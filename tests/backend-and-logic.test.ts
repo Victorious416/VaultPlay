@@ -1,0 +1,1156 @@
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createApiApp } from '../server/app.js';
+import { TtlCache } from '../server/cache.js';
+import { ConfigStore, maskClientId } from '../server/configStore.js';
+import { normalizePlatforms } from '../server/platformNormalizer.js';
+import { CheapSharkProvider } from '../server/providers/cheapSharkProvider.js';
+import { IgdbProvider } from '../server/providers/igdbProvider.js';
+import {
+  DEFAULT_RECOMMENDATIONS_TTL_MS,
+  RecommendationsService,
+} from '../server/providers/recommendationsService.js';
+import { CatalogSearchService } from '../server/providers/searchService.js';
+import { LibraryStorage } from '../server/storage.js';
+import { TwitchTokenManager, type FetchLike } from '../server/twitchAuth.js';
+import type { GameItem, RecommendedGame } from '../shared/types.js';
+import { moveOrReorderGames, sortGamesForCategory } from '../src/hooks/useLibrary.js';
+import {
+  buildShuffledSpotlightDeck,
+  buildSmartSpotlightDeck,
+  computeSmartCategoryCadence,
+  filterEligibleRecommendations,
+  fisherYatesShuffle,
+  formatGenreLabel,
+  reconcileSpotlightDeck,
+} from '../src/utils/recommendations.js';
+import { formatReleaseDatePill, isFutureRelease } from '../src/utils/releaseDate.js';
+import { parseVideoSource } from '../src/utils/video.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'game-tracker-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe('1. Seed & Persistence (LibraryStorage)', () => {
+  it('seeds 5 sample games across all 5 statuses and persists updates, notes, preferences, and clearSampleData', async () => {
+    const dataDir = await makeTempDir();
+    const storage1 = new LibraryStorage(dataDir);
+
+    const initial = await storage1.getLibrary();
+    expect(initial.games).toHaveLength(5);
+    expect(new Set(initial.games.map((g) => g.status))).toEqual(
+      new Set(['now_playing', 'in_queue', 'upcoming', 'completed', 'paused_dropped'])
+    );
+    expect(initial.games.find((g) => g.id === 'seed-zelda-totk')?.platinumed).toBe(true);
+
+    const updatedGames = initial.games.map((g) =>
+      g.id === 'seed-hades-ii'
+        ? {
+            ...g,
+            notes: 'Updated run note',
+            sentiment: 'like' as const,
+            summary: 'Custom brief overview',
+            videoUrl: 'https://youtu.be/l-iHDj3EwdI',
+          }
+        : g
+    );
+    await storage1.saveLibrary({
+      ...initial,
+      games: updatedGames,
+    preferences: {
+      pausedColumnCollapsed: true,
+      categorySorts: { completed: 'year_desc', in_queue: 'name_asc' },
+    },
+    });
+
+    const storage2 = new LibraryStorage(dataDir);
+    const reloaded = await storage2.getLibrary();
+    expect(reloaded.preferences.pausedColumnCollapsed).toBe(true);
+    expect(reloaded.preferences.categorySorts).toEqual({
+      completed: 'year_desc',
+      in_queue: 'name_asc',
+    });
+    expect(reloaded.games.find((g) => g.id === 'seed-hades-ii')?.notes).toBe('Updated run note');
+    expect(reloaded.games.find((g) => g.id === 'seed-hades-ii')?.summary).toBe('Custom brief overview');
+    expect(reloaded.games.find((g) => g.id === 'seed-hades-ii')?.videoUrl).toBe('https://youtu.be/l-iHDj3EwdI');
+    expect(reloaded.games.find((g) => g.id === 'seed-zelda-totk')?.platinumed).toBe(true);
+
+    const cleared = await storage2.clearSampleData();
+    expect(cleared.games).toHaveLength(0);
+
+    const imported = await storage2.importLibrary([
+      {
+        id: 'custom-1',
+        title: 'Clair Obscur: Expedition 33',
+        status: 'now_playing',
+        order: 9,
+        platforms: ['pc'],
+      },
+      {
+        id: 'custom-2',
+        title: 'Hollow Knight: Silksong',
+        status: 'now_playing',
+        order: 2,
+        platforms: ['switch', 'pc'],
+      },
+      {
+        id: 'custom-3',
+        title: 'Astro Bot',
+        status: 'completed',
+        order: 0,
+        platforms: ['playstation'],
+        platinumed: true,
+      },
+    ]);
+    expect(imported.games).toHaveLength(3);
+    expect(imported.games[0].id).toBe('custom-2');
+    expect(imported.games[0].order).toBe(0);
+    expect(imported.games[1].id).toBe('custom-1');
+    expect(imported.games[1].order).toBe(1);
+    expect(imported.games.find((g) => g.id === 'custom-3')?.platinumed).toBe(true);
+  });
+});
+
+describe('2. Twitch OAuth Token Manager', () => {
+  it('caches tokens across calls, refreshes proactively before expiry, and retries once on HTTP 401', async () => {
+    let nowMs = 1_000_000;
+    let tokenCounter = 0;
+
+    const fetchMock = vi.fn<FetchLike>(async (input) => {
+      const url = String(input);
+      if (url.includes('id.twitch.tv/oauth2/token')) {
+        tokenCounter += 1;
+        return new Response(
+          JSON.stringify({
+            access_token: `token-${tokenCounter}`,
+            expires_in: 120,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // First IGDB call fails with 401, retry succeeds
+      if (url.includes('api.igdb.com/v4/games')) {
+        if (tokenCounter <= 2) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              id: 77,
+              name: 'Elden Ring',
+              cover: { image_id: 'co4jni' },
+              platforms: [{ name: 'PC (Microsoft Windows)', abbreviation: 'PC' }],
+              first_release_date: 1645747200,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const tokenManager = new TwitchTokenManager(fetchMock, () => nowMs);
+
+    // Cached across rapid calls -> 1 token fetch
+    const t1 = await tokenManager.getAccessToken('cid', 'sec');
+    const t2 = await tokenManager.getAccessToken('cid', 'sec');
+    expect(t1).toBe('token-1');
+    expect(t2).toBe('token-1');
+    expect(tokenCounter).toBe(1);
+
+    // Advance into <60s remaining window -> proactive refresh
+    nowMs += 65_000;
+    const t3 = await tokenManager.getAccessToken('cid', 'sec');
+    expect(t3).toBe('token-2');
+    expect(tokenCounter).toBe(2);
+
+    // 401 from IGDB triggers invalidate + single retry with token-3
+    const igdb = new IgdbProvider(tokenManager, fetchMock, 0);
+    const searchRes = await igdb.search('Elden Ring', 'cid', 'sec');
+    expect(tokenCounter).toBe(3);
+    expect(searchRes.results).toHaveLength(1);
+    expect(searchRes.results[0].coverUrl).toBe(
+      'https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co4jni.jpg'
+    );
+  });
+});
+
+describe('3. IGDB Provider, Platform Normalization & 10-Min Response Cache', () => {
+  it('formats Apicalypse query, normalizes all 6 platforms, and hits 10-min TTL cache on repeat queries', async () => {
+    expect(
+      normalizePlatforms([
+        { name: 'PlayStation 5', abbreviation: 'PS5' },
+        { name: 'Xbox Series X|S', abbreviation: 'XSX' },
+        { name: 'Nintendo Switch', abbreviation: 'Switch' },
+        { name: 'PC (Microsoft Windows)', abbreviation: 'PC' },
+        { name: 'Steam Deck', abbreviation: 'Steam Deck' },
+        { name: 'iOS', abbreviation: 'iOS' },
+        { name: 'Android' },
+      ])
+    ).toEqual(['playstation', 'xbox', 'switch', 'pc', 'steam_deck', 'mobile']);
+
+    const dataDir = await makeTempDir();
+    const prevId = process.env.IGDB_CLIENT_ID;
+    const prevSecret = process.env.IGDB_CLIENT_SECRET;
+    delete process.env.IGDB_CLIENT_ID;
+    delete process.env.IGDB_CLIENT_SECRET;
+
+    try {
+      const configStore = new ConfigStore(dataDir);
+      await configStore.saveUiCredentials('my_client_id', 'my_client_secret');
+
+      let igdbCalls = 0;
+      let lastBody = '';
+      const fetchMock = vi.fn<FetchLike>(async (input, init) => {
+        const url = String(input);
+        if (url.includes('id.twitch.tv/oauth2/token')) {
+          return new Response(JSON.stringify({ access_token: 'abc', expires_in: 3600 }), {
+            status: 200,
+          });
+        }
+        if (url.includes('api.igdb.com/v4/games')) {
+          igdbCalls += 1;
+          lastBody = String(init?.body ?? '');
+          return new Response(
+            JSON.stringify([
+              {
+                id: 119133,
+                name: 'Hades II',
+                summary: 'Battle beyond the Underworld.',
+                videos: [{ video_id: 'l-iHDj3EwdI' }],
+                cover: { image_id: 'co89ab' },
+                platforms: [
+                  { name: 'PC (Microsoft Windows)', abbreviation: 'PC' },
+                  { name: 'Steam Deck', abbreviation: 'Steam Deck' },
+                ],
+                first_release_date: 1758758400,
+                release_dates: [{ human: 'Sep 25, 2025' }],
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const tokenManager = new TwitchTokenManager(fetchMock);
+      const igdbProvider = new IgdbProvider(tokenManager, fetchMock, 0);
+      const cheapSharkProvider = new CheapSharkProvider(fetchMock);
+      const cache = new TtlCache<Awaited<ReturnType<CatalogSearchService['search']>>>(10 * 60 * 1000);
+      const service = new CatalogSearchService(configStore, igdbProvider, cheapSharkProvider, cache);
+
+      const first = await service.search('Hades "II"');
+      expect(first.provider).toBe('igdb');
+      expect(first.cached).toBe(false);
+      expect(lastBody).toBe(
+        'search "Hades II"; fields name, summary, videos.video_id, cover.image_id, platforms.name, platforms.abbreviation, first_release_date, release_dates.human; limit 12;'
+      );
+      expect(first.results[0].summary).toBe('Battle beyond the Underworld.');
+      expect(first.results[0].videoUrl).toBe('https://www.youtube.com/watch?v=l-iHDj3EwdI');
+      expect(first.results[0].platforms).toEqual(['pc', 'steam_deck']);
+      expect(first.results[0].coverUrl).toBe(
+        'https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co89ab.jpg'
+      );
+
+      const second = await service.search('  hades "ii"  ');
+      expect(second.cached).toBe(true);
+      expect(igdbCalls).toBe(1);
+    } finally {
+      if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
+      if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
+    }
+  });
+});
+
+describe('4. Zero-Config CheapShark Fallback & Secret Masking', () => {
+  it('falls back to CheapShark, upgrades Steam portrait covers, handles offline errors, and masks secrets', async () => {
+    const dataDir = await makeTempDir();
+    const prevId = process.env.IGDB_CLIENT_ID;
+    const prevSecret = process.env.IGDB_CLIENT_SECRET;
+    delete process.env.IGDB_CLIENT_ID;
+    delete process.env.IGDB_CLIENT_SECRET;
+
+    try {
+      let failNetwork = false;
+      const fetchMock = vi.fn<FetchLike>(async (input) => {
+        if (failNetwork) {
+          throw new Error('ENOTFOUND');
+        }
+        const url = String(input);
+        expect(url).toContain('cheapshark.com/api/1.0/games');
+        return new Response(
+          JSON.stringify([
+            {
+              gameID: '248864',
+              steamAppID: '1145350',
+              external: 'Hades II',
+              thumb: 'https://shared.fastly.steamstatic.com/thumb.jpg',
+            },
+          ]),
+          { status: 200 }
+        );
+      });
+
+      const app = createApiApp({ dataDir, fetchFn: fetchMock });
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        const statusRes = await fetch(`${baseUrl}/settings/status`);
+        expect(statusRes.status).toBe(200);
+        const statusJson = (await statusRes.json()) as Record<string, unknown>;
+        expect(statusJson.activeProvider).toBe('cheapshark');
+        expect(statusJson.clientSecret).toBeUndefined();
+
+        const searchRes = await fetch(`${baseUrl}/search?q=hades`);
+        expect(searchRes.status).toBe(200);
+        const searchJson = (await searchRes.json()) as {
+          provider: string;
+          fallbackActive: boolean;
+          results: Array<{ coverUrl: string; fallbackCoverUrl: string }>;
+        };
+        expect(searchJson.provider).toBe('cheapshark');
+        expect(searchJson.fallbackActive).toBe(true);
+        expect(searchJson.results[0].coverUrl).toBe(
+          'https://cdn.cloudflare.steamstatic.com/steam/apps/1145350/library_600x900.jpg'
+        );
+
+        // Offline resilience returns 200 with networkUnavailable instead of 500
+        failNetwork = true;
+        const offlineRes = await fetch(`${baseUrl}/search?q=zelda`);
+        expect(offlineRes.status).toBe(200);
+        const offlineJson = (await offlineRes.json()) as { networkUnavailable?: boolean };
+        expect(offlineJson.networkUnavailable).toBe(true);
+
+        // Verify maskClientId never exposes secret or full ID
+        expect(maskClientId('abcdefghijklmnop')).toBe('abcd••••mnop');
+        expect(maskClientId('short')).toBe('••••');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
+      if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
+    }
+  });
+});
+
+describe('5. Reordering & Release Date Logic', () => {
+  it('reorders within column, moves across columns cleanly, and classifies future release dates', () => {
+    const baseGames: GameItem[] = [
+      {
+        id: 'g1',
+        title: 'Game One',
+        status: 'in_queue',
+        order: 0,
+        platforms: ['pc'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: null,
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'g2',
+        title: 'Game Two (Hidden by filter)',
+        status: 'in_queue',
+        order: 1,
+        platforms: ['switch'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: null,
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'g3',
+        title: 'Game Three',
+        status: 'in_queue',
+        order: 2,
+        platforms: ['pc'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: null,
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    // Reorder g3 above g1 while g2 stays intact
+    const reordered = moveOrReorderGames(baseGames, 'g3', 'in_queue', 'g1', false);
+    const inQueue = reordered
+      .filter((g) => g.status === 'in_queue')
+      .sort((a, b) => a.order - b.order);
+    expect(inQueue.map((g) => g.id)).toEqual(['g3', 'g1', 'g2']);
+    expect(inQueue.map((g) => g.order)).toEqual([0, 1, 2]);
+
+    // Move g1 to now_playing
+    const moved = moveOrReorderGames(reordered, 'g1', 'now_playing');
+    expect(moved.find((g) => g.id === 'g1')?.status).toBe('now_playing');
+    expect(
+      moved
+        .filter((g) => g.status === 'in_queue')
+        .sort((a, b) => a.order - b.order)
+        .map((g) => g.id)
+    ).toEqual(['g3', 'g2']);
+
+    // Release date helpers
+    const now = Date.UTC(2026, 11, 11);
+    expect(isFutureRelease(Date.UTC(2027, 10, 15), 'Nov 2027', now)).toBe(true);
+    expect(isFutureRelease(null, 'TBA', now)).toBe(true);
+    expect(isFutureRelease(Date.UTC(2024, 9, 11), 'Oct 2024', now)).toBe(false);
+    expect(formatReleaseDatePill(Date.UTC(2027, 10, 15), null)).toBe('Nov 2027');
+    expect(formatReleaseDatePill(null, null)).toBe('TBA');
+  });
+
+  it('sorts games within a category by manual, name, and release year with TBA last', () => {
+    const sample: GameItem[] = [
+      {
+        id: 's1',
+        title: 'Zelda',
+        status: 'in_queue',
+        order: 0,
+        platforms: ['switch'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: Date.UTC(2023, 4, 12),
+        releaseDateHuman: 'May 2023',
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 's2',
+        title: 'Astro Bot',
+        status: 'in_queue',
+        order: 1,
+        platforms: ['playstation'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: 'Sep 2024',
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 's3',
+        title: 'Mystery TBA',
+        status: 'in_queue',
+        order: 2,
+        platforms: ['pc'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: 'TBA',
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    expect(sortGamesForCategory(sample, 'manual').map((g) => g.id)).toEqual(['s1', 's2', 's3']);
+    expect(sortGamesForCategory(sample, 'name_asc').map((g) => g.id)).toEqual(['s2', 's3', 's1']);
+    expect(sortGamesForCategory(sample, 'name_desc').map((g) => g.id)).toEqual(['s1', 's3', 's2']);
+    expect(sortGamesForCategory(sample, 'year_desc').map((g) => g.id)).toEqual(['s2', 's1', 's3']);
+    expect(sortGamesForCategory(sample, 'year_asc').map((g) => g.id)).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('parses YouTube and direct video trailer URLs for muted autoplay', () => {
+    const ytWatch = parseVideoSource('https://www.youtube.com/watch?v=l-iHDj3EwdI');
+    expect(ytWatch?.type).toBe('youtube');
+    if (ytWatch?.type === 'youtube') {
+      expect(ytWatch.videoId).toBe('l-iHDj3EwdI');
+      expect(ytWatch.embedUrl).toContain('autoplay=1');
+      expect(ytWatch.embedUrl).toContain('mute=1');
+      expect(ytWatch.embedUrl).not.toContain('loop=1');
+      expect(ytWatch.embedUrl).toContain('controls=0');
+      expect(ytWatch.embedUrl).toContain('modestbranding=1');
+      expect(ytWatch.embedUrl).toContain('rel=0');
+      expect(ytWatch.embedUrl).toContain('iv_load_policy=3');
+      expect(ytWatch.embedUrl).toContain('playsinline=1');
+      expect(ytWatch.embedUrl).toContain('enablejsapi=1');
+    }
+
+    const ytShort = parseVideoSource('https://youtu.be/uHGShqcAHlQ');
+    expect(ytShort?.type).toBe('youtube');
+
+    const ytEmbed = parseVideoSource('https://www.youtube.com/embed/54dabgZJ5YA');
+    expect(ytEmbed?.type).toBe('youtube');
+
+    const mp4 = parseVideoSource('https://cdn.example.com/trailers/game.mp4');
+    expect(mp4).toEqual({ type: 'direct', url: 'https://cdn.example.com/trailers/game.mp4' });
+
+    const webm = parseVideoSource('https://cdn.example.com/trailers/game.webm');
+    expect(webm).toEqual({ type: 'direct', url: 'https://cdn.example.com/trailers/game.webm' });
+
+    expect(parseVideoSource('not-a-valid-url')).toBeNull();
+    expect(parseVideoSource('')).toBeNull();
+  });
+});
+
+describe('8. Clean-Launch Storage Selection & Setup API', () => {
+  async function startTestServer(app: ReturnType<typeof createApiApp>): Promise<{
+    baseUrl: string;
+    close: () => Promise<void>;
+  }> {
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  it('requires storage choice on clean launch, guards library routes, persists appdata choice, and auto-detects it on relaunch', async () => {
+    const portableDataDir = await makeTempDir();
+    const appDataDir = await makeTempDir();
+
+    const app1 = createApiApp({ storageChoices: { portableDataDir, appDataDir } });
+    const srv1 = await startTestServer(app1);
+    try {
+      const statusRes = await fetch(`${srv1.baseUrl}/setup/status`);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as {
+        needsStorageChoice: boolean;
+        portableDataDir: string;
+        appDataDir: string;
+        igdb: { igdbConfigured: boolean };
+      };
+      expect(statusJson.needsStorageChoice).toBe(true);
+      expect(statusJson.portableDataDir).toBe(portableDataDir);
+      expect(statusJson.appDataDir).toBe(appDataDir);
+
+      // Guarded until user picks a storage location
+      const libBefore = await fetch(`${srv1.baseUrl}/library`);
+      expect(libBefore.status).toBe(409);
+
+      // Neither folder has been written to yet
+      expect(await fs.readdir(portableDataDir)).toHaveLength(0);
+      expect(await fs.readdir(appDataDir)).toHaveLength(0);
+
+      // Choose AppData
+      const chooseRes = await fetch(`${srv1.baseUrl}/setup/storage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'appdata' }),
+      });
+      expect(chooseRes.status).toBe(200);
+      const chosenJson = (await chooseRes.json()) as {
+        needsStorageChoice: boolean;
+        activeStorageMode: string;
+        activeDataDir: string;
+      };
+      expect(chosenJson.needsStorageChoice).toBe(false);
+      expect(chosenJson.activeStorageMode).toBe('appdata');
+      expect(chosenJson.activeDataDir).toBe(appDataDir);
+
+      expect(await fs.readdir(portableDataDir)).toHaveLength(0);
+      expect(await fs.readdir(appDataDir)).toContain('library.json');
+
+      const libAfter = await fetch(`${srv1.baseUrl}/library`);
+      expect(libAfter.status).toBe(200);
+    } finally {
+      await srv1.close();
+    }
+
+    // Fresh launch auto-detects appdata and skips the storage prompt
+    const app2 = createApiApp({ storageChoices: { portableDataDir, appDataDir } });
+    const srv2 = await startTestServer(app2);
+    try {
+      const statusRes = await fetch(`${srv2.baseUrl}/setup/status`);
+      const statusJson = (await statusRes.json()) as {
+        needsStorageChoice: boolean;
+        activeStorageMode: string;
+        activeDataDir: string;
+      };
+      expect(statusJson.needsStorageChoice).toBe(false);
+      expect(statusJson.activeStorageMode).toBe('appdata');
+      expect(statusJson.activeDataDir).toBe(appDataDir);
+    } finally {
+      await srv2.close();
+    }
+  });
+
+  it('persists portable choice only to portableDataDir and auto-detects it on relaunch', async () => {
+    const portableDataDir = await makeTempDir();
+    const appDataDir = await makeTempDir();
+
+    const app1 = createApiApp({ storageChoices: { portableDataDir, appDataDir } });
+    const srv1 = await startTestServer(app1);
+    try {
+      const chooseRes = await fetch(`${srv1.baseUrl}/setup/storage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'portable' }),
+      });
+      expect(chooseRes.status).toBe(200);
+      const chosenJson = (await chooseRes.json()) as {
+        needsStorageChoice: boolean;
+        activeStorageMode: string;
+        activeDataDir: string;
+      };
+      expect(chosenJson.needsStorageChoice).toBe(false);
+      expect(chosenJson.activeStorageMode).toBe('portable');
+      expect(chosenJson.activeDataDir).toBe(portableDataDir);
+
+      expect(await fs.readdir(portableDataDir)).toContain('library.json');
+      expect(await fs.readdir(appDataDir)).toHaveLength(0);
+    } finally {
+      await srv1.close();
+    }
+
+    const app2 = createApiApp({ storageChoices: { portableDataDir, appDataDir } });
+    const srv2 = await startTestServer(app2);
+    try {
+      const statusRes = await fetch(`${srv2.baseUrl}/setup/status`);
+      const statusJson = (await statusRes.json()) as {
+        needsStorageChoice: boolean;
+        activeStorageMode: string;
+        activeDataDir: string;
+      };
+      expect(statusJson.needsStorageChoice).toBe(false);
+      expect(statusJson.activeStorageMode).toBe('portable');
+      expect(statusJson.activeDataDir).toBe(portableDataDir);
+    } finally {
+      await srv2.close();
+    }
+  });
+
+  it('auto-detects existing igdb-config.json in appDataDir even without library.json', async () => {
+    const portableDataDir = await makeTempDir();
+    const appDataDir = await makeTempDir();
+    const prevId = process.env.IGDB_CLIENT_ID;
+    const prevSecret = process.env.IGDB_CLIENT_SECRET;
+    delete process.env.IGDB_CLIENT_ID;
+    delete process.env.IGDB_CLIENT_SECRET;
+
+    await fs.writeFile(
+      path.join(appDataDir, 'igdb-config.json'),
+      JSON.stringify({
+        clientId: 'test-client-1234',
+        clientSecret: 'test-secret-5678',
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8'
+    );
+
+    const app = createApiApp({ storageChoices: { portableDataDir, appDataDir } });
+    const srv = await startTestServer(app);
+    try {
+      const statusRes = await fetch(`${srv.baseUrl}/setup/status`);
+      const statusJson = (await statusRes.json()) as {
+        needsStorageChoice: boolean;
+        activeStorageMode: string;
+        activeDataDir: string;
+        igdb: { igdbConfigured: boolean };
+      };
+      expect(statusJson.needsStorageChoice).toBe(false);
+      expect(statusJson.activeStorageMode).toBe('appdata');
+      expect(statusJson.activeDataDir).toBe(appDataDir);
+      expect(statusJson.igdb.igdbConfigured).toBe(true);
+    } finally {
+      await srv.close();
+      if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
+      if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
+    }
+  });
+});
+
+describe('9. Strict .env-Only Auth & /api/igdb/search Proxy', () => {
+  it('uses server-side env vars for /igdb/search and /settings/test-igdb without exposing clientSecret', async () => {
+    const dataDir = await makeTempDir();
+    const prevId = process.env.IGDB_CLIENT_ID;
+    const prevSecret = process.env.IGDB_CLIENT_SECRET;
+    process.env.IGDB_CLIENT_ID = 'env_client_id_1234';
+    process.env.IGDB_CLIENT_SECRET = 'super_secret_env_value';
+
+    let tokenCalls = 0;
+    let lastClientIdHeader = '';
+    let lastAuthHeader = '';
+
+    const fetchMock = vi.fn<FetchLike>(async (input, init) => {
+      const url = String(input);
+      if (url.includes('id.twitch.tv/oauth2/token')) {
+        tokenCalls += 1;
+        return new Response(JSON.stringify({ access_token: 'tok_env_1', expires_in: 3600 }), {
+          status: 200,
+        });
+      }
+      if (url.includes('api.igdb.com/v4/games')) {
+        const headers = new Headers(init?.headers);
+        lastClientIdHeader = headers.get('Client-ID') ?? '';
+        lastAuthHeader = headers.get('Authorization') ?? '';
+        return new Response(
+          JSON.stringify([
+            {
+              id: 42,
+              name: 'Cyberpunk 2077',
+              cover: { image_id: 'co4hk8' },
+              platforms: [{ name: 'PC (Microsoft Windows)', abbreviation: 'PC' }],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const app = createApiApp({ dataDir, fetchFn: fetchMock });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const statusRes = await fetch(`${baseUrl}/settings/status`);
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as Record<string, unknown>;
+      expect(statusJson.credentialSource).toBe('env');
+      expect(statusJson.maskedClientId).toBe('env_••••1234');
+      expect(statusJson.clientSecret).toBeUndefined();
+      expect(JSON.stringify(statusJson)).not.toContain('super_secret_env_value');
+
+      const searchRes = await fetch(`${baseUrl}/igdb/search?q=cyberpunk`);
+      expect(searchRes.status).toBe(200);
+      const searchJson = (await searchRes.json()) as {
+        provider: string;
+        results: Array<{ title: string }>;
+      };
+      expect(searchJson.provider).toBe('igdb');
+      expect(searchJson.results[0].title).toBe('Cyberpunk 2077');
+      expect(lastClientIdHeader).toBe('env_client_id_1234');
+      expect(lastAuthHeader).toBe('Bearer tok_env_1');
+      expect(tokenCalls).toBe(1);
+
+      // Test connection uses server-side env vars without any request body
+      const testRes = await fetch(`${baseUrl}/settings/test-igdb`, { method: 'POST' });
+      expect(testRes.status).toBe(200);
+      const testJson = (await testRes.json()) as { ok: boolean; status: { connectionState: string } };
+      expect(testJson.ok).toBe(true);
+      expect(testJson.status.connectionState).toBe('connected');
+
+      // Credential write/delete endpoints are removed in strict .env-only mode
+      const saveRes = await fetch(`${baseUrl}/settings/igdb`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientId: 'a', clientSecret: 'b' }),
+      });
+      expect(saveRes.status).toBe(404);
+      const delRes = await fetch(`${baseUrl}/settings/igdb`, { method: 'DELETE' });
+      expect(delRes.status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
+      else delete process.env.IGDB_CLIENT_ID;
+      if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
+      else delete process.env.IGDB_CLIENT_SECRET;
+    }
+  });
+});
+
+describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () => {
+  it('queries IGDB upcoming & trending filters, maps PS5/PC/Switch platforms, caches 18h on disk, and rejects invalid mode', async () => {
+    const dataDir = await makeTempDir();
+    const prevId = process.env.IGDB_CLIENT_ID;
+    const prevSecret = process.env.IGDB_CLIENT_SECRET;
+    process.env.IGDB_CLIENT_ID = 'rec_client_id';
+    process.env.IGDB_CLIENT_SECRET = 'rec_client_secret';
+
+    const queries: string[] = [];
+    const fetchMock = vi.fn<FetchLike>(async (input, init) => {
+      const url = String(input);
+      if (url.includes('id.twitch.tv/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'rec_tok', expires_in: 3600 }), {
+          status: 200,
+        });
+      }
+      if (url.includes('api.igdb.com/v4/games')) {
+        const body = String(init?.body ?? '');
+        queries.push(body);
+        if (body.includes('sort hypes desc')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 9001,
+                name: 'Future Odyssey',
+                cover: { image_id: 'co_future1' },
+                genres: [
+                  { name: 'Role-playing (RPG)' },
+                  { name: 'Adventure' },
+                ],
+                platforms: [
+                  { id: 167, name: 'PlayStation 5', abbreviation: 'PS5' },
+                  { id: 6, name: 'PC (Microsoft Windows)', abbreviation: 'PC' },
+                  { id: 48, name: 'PlayStation 4', abbreviation: 'PS4' },
+                ],
+                first_release_date: Math.floor(Date.now() / 1000) + 60 * 24 * 60 * 60,
+                release_dates: [{ human: 'Mar 2027' }],
+                hypes: 420,
+                summary: 'Upcoming epic.',
+                videos: [{ video_id: 'dQw4w9WgXcQ' }],
+              },
+              {
+                id: 9002,
+                name: 'No Cover Game',
+                platforms: [{ id: 6, name: 'PC' }],
+                hypes: 99,
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              id: 8001,
+              name: 'Recent Hit',
+              cover: { image_id: 'co_recent1' },
+              platforms: [{ id: 130, name: 'Nintendo Switch', abbreviation: 'Switch' }],
+              first_release_date: Math.floor(Date.now() / 1000) - 20 * 24 * 60 * 60,
+              total_rating: 91.6,
+              total_rating_count: 85,
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const app1 = createApiApp({ dataDir, fetchFn: fetchMock });
+    const server1 = http.createServer(app1);
+    await new Promise<void>((resolve) => server1.listen(0, '127.0.0.1', () => resolve()));
+    const port1 = (server1.address() as { port: number }).port;
+
+    try {
+      const badRes = await fetch(`http://127.0.0.1:${port1}/recommendations?mode=bogus`);
+      expect(badRes.status).toBe(400);
+
+      const upRes = await fetch(`http://127.0.0.1:${port1}/recommendations?mode=upcoming`);
+      expect(upRes.status).toBe(200);
+      const upJson = (await upRes.json()) as {
+        cached: boolean;
+        igdbConfigured: boolean;
+        results: RecommendedGame[];
+      };
+      expect(upJson.igdbConfigured).toBe(true);
+      expect(upJson.cached).toBe(false);
+      expect(upJson.results).toHaveLength(1);
+      expect(upJson.results[0].coverUrl).toBe(
+        'https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co_future1.jpg'
+      );
+      expect(upJson.results[0].platforms).toEqual(['playstation', 'pc']);
+      expect(upJson.results[0].genres).toEqual(['Role-playing (RPG)', 'Adventure']);
+      expect(queries[0]).toContain('genres.name');
+      expect(queries[0]).toContain('platforms = (6, 130, 167)');
+      expect(queries[0]).toContain('cover != null');
+      expect(queries[0]).toContain('sort hypes desc');
+      expect(queries[0]).toContain('limit 30');
+
+      const trRes = await fetch(`http://127.0.0.1:${port1}/recommendations?mode=trending`);
+      expect(trRes.status).toBe(200);
+      const trJson = (await trRes.json()) as {
+        cached: boolean;
+        results: RecommendedGame[];
+      };
+      expect(trJson.cached).toBe(false);
+      expect(trJson.results[0].totalRating).toBe(92);
+      expect(trJson.results[0].platforms).toEqual(['switch']);
+      expect(queries[1]).toContain('platforms = (6, 130, 167)');
+      expect(queries[1]).toContain('total_rating_count > 10');
+      expect(queries[1]).toContain('sort total_rating desc');
+      expect(queries[1]).toContain('limit 30');
+
+      // Second call hits memory cache
+      const upCached = await (await fetch(`http://127.0.0.1:${port1}/recommendations?mode=upcoming`)).json() as {
+        cached: boolean;
+      };
+      expect(upCached.cached).toBe(true);
+      expect(queries).toHaveLength(2);
+
+      // Combined mode merges and deduplicates upcoming + trending straight from cache
+      const combinedJson = (await (
+        await fetch(`http://127.0.0.1:${port1}/recommendations?mode=combined`)
+      ).json()) as {
+        mode: string;
+        cached: boolean;
+        igdbConfigured: boolean;
+        results: RecommendedGame[];
+      };
+      expect(combinedJson.mode).toBe('combined');
+      expect(combinedJson.cached).toBe(true);
+      expect(combinedJson.igdbConfigured).toBe(true);
+      expect(combinedJson.results.map((g) => g.igdbId)).toEqual([9001, 8001]);
+      expect(queries).toHaveLength(2);
+    } finally {
+      await new Promise<void>((resolve) => server1.close(() => resolve()));
+    }
+
+    // Fresh instance reads persisted recommendations-cache.json without hitting IGDB again
+    const app2 = createApiApp({ dataDir, fetchFn: fetchMock });
+    const server2 = http.createServer(app2);
+    await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', () => resolve()));
+    const port2 = (server2.address() as { port: number }).port;
+    try {
+      const reloaded = await (await fetch(`http://127.0.0.1:${port2}/recommendations?mode=upcoming`)).json() as {
+        cached: boolean;
+        results: RecommendedGame[];
+      };
+      expect(reloaded.cached).toBe(true);
+      expect(reloaded.results).toHaveLength(1);
+      expect(queries).toHaveLength(2);
+
+      // Verify TTL expiry triggers a fresh fetch
+      let fakeNow = Date.now();
+      const configStore = new ConfigStore(dataDir);
+      const tokenManager = new TwitchTokenManager(fetchMock, () => fakeNow);
+      const igdbProvider = new IgdbProvider(tokenManager, fetchMock, 0);
+      const svc = new RecommendationsService(configStore, igdbProvider, dataDir, {
+        ttlMs: DEFAULT_RECOMMENDATIONS_TTL_MS,
+        nowFn: () => fakeNow,
+      });
+      fakeNow += DEFAULT_RECOMMENDATIONS_TTL_MS + 1000;
+      const refreshed = await svc.getRecommendations('upcoming');
+      expect(refreshed.cached).toBe(false);
+      expect(queries).toHaveLength(3);
+
+      // Verify stale v1 disk cache (missing schemaVersion: 2) is ignored and refreshed
+      await fs.writeFile(
+        path.join(dataDir, 'recommendations-cache.json'),
+        JSON.stringify({
+          upcoming: {
+            results: [{ igdbId: 1 }],
+            fetchedAt: new Date(fakeNow).toISOString(),
+            expiresAt: fakeNow + DEFAULT_RECOMMENDATIONS_TTL_MS,
+          },
+        }),
+        'utf8'
+      );
+      svc.clearCache();
+      const afterV1 = await svc.getRecommendations('upcoming');
+      expect(afterV1.cached).toBe(false);
+      expect(afterV1.results[0].genres).toEqual(['Role-playing (RPG)', 'Adventure']);
+      expect(queries).toHaveLength(4);
+    } finally {
+      await new Promise<void>((resolve) => server2.close(() => resolve()));
+      if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
+      else delete process.env.IGDB_CLIENT_ID;
+      if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
+      else delete process.env.IGDB_CLIENT_SECRET;
+    }
+  });
+
+  it('filters library/dismissed IDs, runs true Fisher-Yates shuffle, reconciles spotlight deck, formats genres, and persists dismissed IDs', async () => {
+    const pool: RecommendedGame[] = Array.from({ length: 10 }, (_, idx) => ({
+      igdbId: 100 + idx,
+      externalId: `igdb:${100 + idx}`,
+      title: `Rec Game ${idx}`,
+      coverUrl: `https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co${idx}.jpg`,
+      platforms: ['pc'],
+      genres: ['Role-playing (RPG)'],
+      firstReleaseTimestamp: null,
+      releaseDateHuman: 'TBA',
+      releaseYear: null,
+      hypes: 100 - idx,
+      totalRating: null,
+      totalRatingCount: null,
+      summary: null,
+      videoUrl: null,
+    }));
+
+    const libraryGames: GameItem[] = [
+      {
+        id: 'lib-1',
+        igdbId: 100,
+        title: 'Rec Game 0',
+        status: 'in_queue',
+        order: 0,
+        platforms: ['pc'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: null,
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'lib-2',
+        externalId: 'igdb:102',
+        title: 'Rec Game 2',
+        status: 'upcoming',
+        order: 0,
+        platforms: ['pc'],
+        coverUrl: null,
+        customCoverUrl: null,
+        firstReleaseTimestamp: null,
+        releaseDateHuman: null,
+        sentiment: null,
+        notes: '',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const eligible = filterEligibleRecommendations(pool, libraryGames, [101]);
+    expect(eligible.map((g) => g.igdbId)).toEqual([103, 104, 105, 106, 107, 108, 109]);
+
+    // Pure Fisher-Yates shuffle produces a full permutation without mutating input
+    const input = [1, 2, 3, 4, 5];
+    const shuffledInput = fisherYatesShuffle(input, () => 0);
+    expect(input).toEqual([1, 2, 3, 4, 5]);
+    expect(shuffledInput).toEqual([2, 3, 4, 5, 1]);
+
+    // Deck builder avoids repeating the currently displayed first game
+    const deck1 = buildShuffledSpotlightDeck(eligible, null, () => 0);
+    expect(deck1[0]).toBe(104);
+    expect(new Set(deck1)).toEqual(new Set(eligible.map((g) => g.igdbId)));
+
+    const deck2 = buildShuffledSpotlightDeck(eligible, 104, () => 0);
+    expect(deck2[0]).not.toBe(104);
+    expect(deck2).toHaveLength(eligible.length);
+
+    // Reconcile preserves existing shuffled order on dismiss/add and appends restored items
+    const afterRemove = reconcileSpotlightDeck(
+      [105, 103, 109, 107],
+      filterEligibleRecommendations(pool, libraryGames, [101, 103])
+    );
+    expect(afterRemove.slice(0, 3)).toEqual([105, 109, 107]);
+    expect(afterRemove).toHaveLength(6);
+
+    // Genre label formatting
+    expect(formatGenreLabel('Role-playing (RPG)')).toBe('RPG');
+    expect(formatGenreLabel('Real Time Strategy (RTS)')).toBe('RTS');
+    expect(formatGenreLabel('Turn-based strategy (TBS)')).toBe('Turn-Based Strategy');
+    expect(formatGenreLabel("Hack and slash/Beat 'em up")).toBe('Hack & Slash');
+    expect(formatGenreLabel('Adventure')).toBe('Adventure');
+
+    // Persistence of recommendedCollapsed and dismissedRecommendationIds
+    const dataDir = await makeTempDir();
+    const storage = new LibraryStorage(dataDir);
+    const initial = await storage.getLibrary();
+    await storage.saveLibrary({
+      ...initial,
+      preferences: {
+        ...initial.preferences,
+        recommendedCollapsed: true,
+        dismissedRecommendationIds: [104, 104, 109, -1],
+      },
+    });
+    const reloaded = await new LibraryStorage(dataDir).getLibrary();
+    expect(reloaded.preferences.recommendedCollapsed).toBe(true);
+    expect(reloaded.preferences.dismissedRecommendationIds).toEqual([104, 109]);
+  });
+
+  it('computes smart category cadence and interleaves Queue vs Upcoming recommendations', () => {
+    const mkLib = (status: GameItem['status'], idx: number): GameItem => ({
+      id: `${status}-${idx}`,
+      title: `${status} ${idx}`,
+      status,
+      order: idx,
+      platforms: ['pc'],
+      coverUrl: null,
+      customCoverUrl: null,
+      firstReleaseTimestamp: null,
+      releaseDateHuman: null,
+      sentiment: null,
+      notes: '',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    });
+
+    // Backlog-light (1 playing/queued, 3 upcoming) -> 2:1 Queue bias
+    const lightLib = [mkLib('now_playing', 0), mkLib('upcoming', 0), mkLib('upcoming', 1), mkLib('upcoming', 2)];
+    expect(computeSmartCategoryCadence(lightLib)).toEqual({ queueStep: 2, upcomingStep: 1 });
+
+    // Backlog-heavy (5 playing/queued, 1 upcoming) -> 2:1 Upcoming bias
+    const heavyLib = [
+      mkLib('now_playing', 0),
+      mkLib('in_queue', 0),
+      mkLib('in_queue', 1),
+      mkLib('in_queue', 2),
+      mkLib('in_queue', 3),
+      mkLib('upcoming', 0),
+    ];
+    expect(computeSmartCategoryCadence(heavyLib)).toEqual({ queueStep: 1, upcomingStep: 2 });
+
+    // Balanced -> 1:1 alternation
+    const balancedLib = [mkLib('now_playing', 0), mkLib('in_queue', 0), mkLib('upcoming', 0), mkLib('upcoming', 1)];
+    expect(computeSmartCategoryCadence(balancedLib)).toEqual({ queueStep: 1, upcomingStep: 1 });
+
+    const nowMs = Date.UTC(2026, 11, 23);
+    const futureTs = nowMs + 60 * 24 * 60 * 60 * 1000;
+    const pastTs = nowMs - 30 * 24 * 60 * 60 * 1000;
+    const mkRec = (igdbId: number, ts: number): RecommendedGame => ({
+      igdbId,
+      externalId: `igdb:${igdbId}`,
+      title: `Game ${igdbId}`,
+      coverUrl: `https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co${igdbId}.jpg`,
+      platforms: ['pc'],
+      genres: [],
+      firstReleaseTimestamp: ts,
+      releaseDateHuman: null,
+      releaseYear: null,
+      hypes: null,
+      totalRating: null,
+      totalRatingCount: null,
+      summary: null,
+      videoUrl: null,
+    });
+
+    const mixedPool = [
+      mkRec(1, pastTs),
+      mkRec(2, pastTs),
+      mkRec(3, pastTs),
+      mkRec(4, pastTs),
+      mkRec(10, futureTs),
+      mkRec(11, futureTs),
+      mkRec(12, futureTs),
+    ];
+    const smartDeckLight = buildSmartSpotlightDeck(mixedPool, lightLib, null, () => 0, nowMs);
+    const isQueueId = (id: number) => id < 10;
+    // With rng() = 0, Queue leads and emits 2 Queue titles before 1 Upcoming title
+    expect(smartDeckLight.slice(0, 3).map(isQueueId)).toEqual([true, true, false]);
+    expect(new Set(smartDeckLight)).toEqual(new Set(mixedPool.map((g) => g.igdbId)));
+
+    // avoidFirstId prevents repeating the current card
+    const avoidDeck = buildSmartSpotlightDeck(mixedPool, lightLib, smartDeckLight[0], () => 0, nowMs);
+    expect(avoidDeck[0]).not.toBe(smartDeckLight[0]);
+  });
+});

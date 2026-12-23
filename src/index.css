@@ -1,0 +1,134 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #090612;
+    color: #F1F5F9;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+}
+
+.vice-backdrop {
+  background-color: #090612;
+  background-image:
+    radial-gradient(ellipse 68% 46% at 10% -8%, rgba(255, 46, 151, 0.16), transparent 68%),
+    radial-gradient(ellipse 60% 42% at 92% 0%, rgba(0, 240, 255, 0.12), transparent 66%),
+    radial-gradient(ellipse 75% 45% at 50% 108%, rgba(255, 159, 67, 0.10), transparent 70%);
+}
+
+.electron-drag {
+  -webkit-app-region: drag;
+}
+
+.electron-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Custom ultra-slim Vice scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 77, 158, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 240, 255, 0.45);
+}
+
+@keyframes spotlightSlideNext {
+  0% {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0) scale(0.994);
+    animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(-1.8px, 0, 0) scale(1);
+    animation-timing-function: ease-in-out;
+  }
+  76% {
+    transform: translate3d(0.6px, 0, 0);
+    animation-timing-function: ease-out;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes spotlightSlidePrev {
+  0% {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0) scale(0.994);
+    animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(1.8px, 0, 0) scale(1);
+    animation-timing-function: ease-in-out;
+  }
+  76% {
+    transform: translate3d(-0.6px, 0, 0);
+    animation-timing-function: ease-out;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes spotlightFadeIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0) scale(0.992);
+    animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(-1.4px, 0, 0) scale(1.002);
+    animation-timing-function: ease-in-out;
+  }
+  76% {
+    transform: translate3d(0.45px, 0, 0) scale(1);
+    animation-timing-function: ease-out;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.spotlight-anim-next {
+  animation: spotlightSlideNext 350ms both;
+  will-change: transform, opacity;
+}
+
+.spotlight-anim-prev {
+  animation: spotlightSlidePrev 350ms both;
+  will-change: transform, opacity;
+}
+
+.spotlight-anim-fade {
+  animation: spotlightFadeIn 340ms both;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spotlight-anim-next,
+  .spotlight-anim-prev,
+  .spotlight-anim-fade {
+    animation: none;
+    transform: none;
+  }
+}

@@ -1,0 +1,537 @@
+import {
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Eye,
+  Flame,
+  ListPlus,
+  RotateCcw,
+  Star,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  GameItem,
+  IgdbStatusResponse,
+  RecommendationsResponse,
+  RecommendedGame,
+} from '../../shared/types';
+import { apiClient } from '../api/client';
+import type { AddGameInput } from '../hooks/useLibrary';
+import {
+  buildSmartSpotlightDeck,
+  filterEligibleRecommendations,
+  formatGenreLabel,
+  reconcileSpotlightDeck,
+} from '../utils/recommendations';
+import { isFutureRelease } from '../utils/releaseDate';
+import { GameCoverArt } from './GameCoverArt';
+import { PlatformIcon } from './PlatformIcon';
+
+const AUTO_ADVANCE_MS = 8000;
+const AUTO_ADVANCE_TICK_MS = 200;
+const HOVER_ELAPSED_CAP_MS = 6000;
+
+interface RecommendedShelfProps {
+  libraryGames: GameItem[];
+  libraryReady: boolean;
+  dismissedIds: number[];
+  igdbStatus: IgdbStatusResponse | null;
+  selectedRecommendedIgdbId?: number | null;
+  onSelectRecommended?: (game: RecommendedGame) => void;
+  onDismiss: (igdbId: number) => void;
+  onResetDismissed: () => void;
+  onAddGame: (input: AddGameInput) => GameItem;
+  onOpenSettings: () => void;
+}
+
+type TransitionDir = 'next' | 'prev' | 'fade';
+
+export function RecommendedShelf({
+  libraryGames,
+  libraryReady,
+  dismissedIds,
+  igdbStatus,
+  selectedRecommendedIgdbId = null,
+  onSelectRecommended,
+  onDismiss,
+  onResetDismissed,
+  onAddGame,
+  onOpenSettings,
+}: RecommendedShelfProps) {
+  const [response, setResponse] = useState<RecommendationsResponse | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [deckIds, setDeckIds] = useState<number[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [transitionDir, setTransitionDir] = useState<TransitionDir>('fade');
+  const [animNonce, setAnimNonce] = useState(0);
+  const [isHovered, setIsHovered] = useState(false);
+  const [isInView, setIsInView] = useState(true);
+
+  const sectionRef = useRef<HTMLElement>(null);
+  const libraryGamesRef = useRef(libraryGames);
+  const dismissedIdsRef = useRef(dismissedIds);
+  const isHoveredRef = useRef(false);
+  const isInViewRef = useRef(true);
+  const elapsedMsRef = useRef(0);
+
+  useEffect(() => {
+    libraryGamesRef.current = libraryGames;
+  }, [libraryGames]);
+
+  useEffect(() => {
+    dismissedIdsRef.current = dismissedIds;
+  }, [dismissedIds]);
+
+  // Track whether the spotlight is scrolled into view so rotation pauses while off-screen
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        const visible = entry.isIntersecting && entry.intersectionRatio >= 0.35;
+        isInViewRef.current = visible;
+        setIsInView(visible);
+      },
+      { threshold: [0, 0.35, 0.6, 1] }
+    );
+
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  const loadCombined = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const data = await apiClient.getRecommendations('combined');
+      setResponse(data);
+
+      const eligible = filterEligibleRecommendations(
+        data.results,
+        libraryGamesRef.current,
+        dismissedIdsRef.current
+      );
+      const smartDeck = buildSmartSpotlightDeck(eligible, libraryGamesRef.current);
+
+      setDeckIds(smartDeck);
+      setActiveIndex(0);
+      setTransitionDir('fade');
+      setAnimNonce((n) => n + 1);
+    } catch (err) {
+      setResponse({
+        mode: 'combined',
+        results: [],
+        cached: false,
+        fetchedAt: null,
+        igdbConfigured: Boolean(igdbStatus?.igdbConfigured),
+        networkUnavailable: true,
+        message: err instanceof Error ? err.message : 'Failed to load recommendations.',
+      });
+    } finally {
+      setIsLoading(false);
+    }
+  }, [igdbStatus?.igdbConfigured]);
+
+  // Wait until library finishes loading so initial smart shuffle excludes board & dismissed IDs immediately
+  useEffect(() => {
+    if (!libraryReady) return;
+    if (response) {
+      if (!response.igdbConfigured && igdbStatus?.igdbConfigured && !isLoading) {
+        void loadCombined();
+      }
+      return;
+    }
+    if (!isLoading) {
+      void loadCombined();
+    }
+  }, [libraryReady, response, isLoading, igdbStatus?.igdbConfigured, loadCombined]);
+
+  const eligiblePool = useMemo(
+    () => filterEligibleRecommendations(response?.results ?? [], libraryGames, dismissedIds),
+    [response?.results, libraryGames, dismissedIds]
+  );
+
+  const eligibleById = useMemo(() => {
+    const map = new Map<number, RecommendedGame>();
+    for (const game of eligiblePool) {
+      map.set(game.igdbId, game);
+    }
+    return map;
+  }, [eligiblePool]);
+
+  const effectiveDeckIds = useMemo(
+    () => reconcileSpotlightDeck(deckIds, eligiblePool, libraryGames),
+    [deckIds, eligiblePool, libraryGames]
+  );
+
+  // Sync reconciled deck back into state so order remains stable after dismiss/add/reset
+  useEffect(() => {
+    setDeckIds((current) => {
+      if (
+        current.length === effectiveDeckIds.length &&
+        current.every((id, idx) => id === effectiveDeckIds[idx])
+      ) {
+        return current;
+      }
+      return effectiveDeckIds;
+    });
+  }, [effectiveDeckIds]);
+
+  const deckLength = effectiveDeckIds.length;
+  const safeIndex = deckLength > 0 ? ((activeIndex % deckLength) + deckLength) % deckLength : 0;
+  const activeGame = deckLength > 0 ? eligibleById.get(effectiveDeckIds[safeIndex]) ?? null : null;
+
+  const advance = useCallback(
+    (delta: 1 | -1) => {
+      if (deckLength <= 1) return;
+      setTransitionDir(delta > 0 ? 'next' : 'prev');
+      setActiveIndex((current) => ((current + delta) % deckLength + deckLength) % deckLength);
+      setAnimNonce((n) => n + 1);
+    },
+    [deckLength]
+  );
+
+  // Auto-advance every 8 seconds, pausing cleanly while hovered, scrolled out of view, or tab is hidden
+  useEffect(() => {
+    elapsedMsRef.current = 0;
+    if (deckLength <= 1 || !activeGame) return;
+
+    const timer = window.setInterval(() => {
+      if (isHoveredRef.current || !isInViewRef.current || document.hidden) {
+        elapsedMsRef.current = Math.min(elapsedMsRef.current, HOVER_ELAPSED_CAP_MS);
+        return;
+      }
+      elapsedMsRef.current += AUTO_ADVANCE_TICK_MS;
+      if (elapsedMsRef.current >= AUTO_ADVANCE_MS) {
+        elapsedMsRef.current = 0;
+        advance(1);
+      }
+    }, AUTO_ADVANCE_TICK_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [deckLength, activeGame?.igdbId, animNonce, advance]);
+
+  const handleQuickAdd = (game: RecommendedGame, status: 'in_queue' | 'upcoming') => {
+    setTransitionDir('next');
+    setAnimNonce((n) => n + 1);
+    onAddGame({
+      igdbId: game.igdbId,
+      externalId: game.externalId,
+      title: game.title,
+      status,
+      platforms: game.platforms.length > 0 ? game.platforms : ['pc'],
+      supportedPlatforms: game.platforms.length > 0 ? game.platforms : ['pc'],
+      coverUrl: game.coverUrl,
+      firstReleaseTimestamp: game.firstReleaseTimestamp,
+      releaseDateHuman: game.releaseDateHuman,
+      summary: game.summary,
+      videoUrl: game.videoUrl,
+    });
+  };
+
+  const handleDismiss = (igdbId: number) => {
+    setTransitionDir('next');
+    setAnimNonce((n) => n + 1);
+    onDismiss(igdbId);
+  };
+
+  const showNotConfigured = response !== null && !response.igdbConfigured && !isLoading;
+
+  const showNetworkError =
+    response !== null && response.igdbConfigured && response.networkUnavailable && !isLoading;
+
+  const animClass =
+    transitionDir === 'next'
+      ? 'spotlight-anim-next'
+      : transitionDir === 'prev'
+        ? 'spotlight-anim-prev'
+        : 'spotlight-anim-fade';
+
+  const releaseLabel =
+    activeGame?.releaseDateHuman || (activeGame?.releaseYear ? String(activeGame.releaseYear) : null);
+  const isUpcomingGame = activeGame
+    ? isFutureRelease(activeGame.firstReleaseTimestamp, activeGame.releaseDateHuman)
+    : false;
+
+  return (
+    <section
+      ref={sectionRef}
+      aria-label="Recommended games spotlight"
+      onMouseEnter={() => {
+        isHoveredRef.current = true;
+        setIsHovered(true);
+      }}
+      onMouseLeave={() => {
+        isHoveredRef.current = false;
+        setIsHovered(false);
+      }}
+      className="relative shrink-0 rounded-xl border border-[#FF2E97]/25 bg-[#120C21]/90 p-2 sm:p-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.35)] overflow-hidden"
+    >
+      {isLoading || !libraryReady ? (
+        <div className="flex gap-3 items-stretch animate-pulse">
+          <div className="w-[88px] sm:w-[100px] aspect-[3/4] shrink-0 rounded-lg bg-white/[0.06]" />
+          <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5 gap-1.5">
+            <div className="space-y-1.5">
+              <div className="h-4 w-2/5 rounded bg-white/[0.08]" />
+              <div className="flex gap-1.5">
+                <div className="h-4 w-16 rounded bg-white/[0.06]" />
+                <div className="h-4 w-14 rounded bg-white/[0.06]" />
+                <div className="h-4 w-20 rounded bg-white/[0.06]" />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <div className="h-3 w-full rounded bg-white/[0.05]" />
+              <div className="h-3 w-4/5 rounded bg-white/[0.05]" />
+            </div>
+            <div className="flex gap-1.5">
+              <div className="h-6 w-32 rounded-lg bg-white/[0.08]" />
+              <div className="h-6 w-24 rounded-lg bg-white/[0.08]" />
+            </div>
+          </div>
+        </div>
+      ) : showNotConfigured ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#FF9F43]/30 bg-[#FF9F43]/10 px-3 py-2 text-xs text-amber-100">
+          <span>
+            Add <code className="text-amber-50">IGDB_CLIENT_ID</code> and{' '}
+            <code className="text-amber-50">IGDB_CLIENT_SECRET</code> to your server-side{' '}
+            <code className="text-amber-50">.env</code> file to unlock IGDB recommendations.
+          </span>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-[#FF9F43]/25 transition-colors"
+          >
+            Open Settings
+          </button>
+        </div>
+      ) : showNetworkError ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-100">
+          <span>{response?.message || 'Unable to load IGDB recommendations.'}</span>
+          <button
+            type="button"
+            onClick={() => void loadCombined()}
+            className="rounded-md border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/25 transition-colors"
+          >
+            Retry
+          </button>
+        </div>
+      ) : !activeGame ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#171029]/70 px-3 py-2 text-xs text-slate-300">
+          <span>
+            {dismissedIds.length > 0
+              ? 'All available recommendations are already in your library or hidden.'
+              : 'No matching recommendations available right now.'}
+          </span>
+          {dismissedIds.length > 0 && (
+            <button
+              type="button"
+              onClick={onResetDismissed}
+              className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-2.5 py-1 text-[11px] font-semibold text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Reset hidden ({dismissedIds.length})</span>
+            </button>
+          )}
+        </div>
+      ) : (
+        <div
+          key={`${activeGame.igdbId}-${animNonce}`}
+          className={`relative flex gap-3 items-stretch ${animClass}`}
+        >
+          {/* Soft ambient artwork glow behind the spotlight */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -inset-3 -z-0 opacity-20 blur-2xl"
+            style={{
+              backgroundImage: `url("${activeGame.coverUrl}")`,
+              backgroundSize: 'cover',
+              backgroundPosition: 'center',
+            }}
+          />
+
+          {/* Left: Clickable Sharp 3:4 Portrait Cover Art */}
+          <button
+            type="button"
+            onClick={() => onSelectRecommended?.(activeGame)}
+            title="Preview on right panel"
+            aria-label={`Preview ${activeGame.title} in detail panel`}
+            className={`relative z-10 w-[88px] sm:w-[100px] shrink-0 self-center rounded-lg overflow-hidden border transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF] ${
+              selectedRecommendedIgdbId === activeGame.igdbId
+                ? 'border-[#00F0FF] ring-2 ring-[#00F0FF]/45 shadow-[0_0_20px_rgba(0,240,255,0.3)]'
+                : 'border-white/20 shadow-[0_10px_24px_rgba(0,0,0,0.65)] hover:border-[#00F0FF]/70 hover:shadow-[0_0_18px_rgba(0,240,255,0.25)]'
+            }`}
+          >
+            <GameCoverArt
+              title={activeGame.title}
+              coverUrl={activeGame.coverUrl}
+              className="w-full"
+            />
+          </button>
+
+          {/* Right: Game About Information + Actions + Navigation */}
+          <div className="relative z-10 flex-1 min-w-0 flex flex-col justify-between gap-1.5">
+            {/* Top: Title & Metadata Badges */}
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-start justify-between gap-2">
+                <h3
+                  title={activeGame.title}
+                  className="text-sm sm:text-[15px] font-bold leading-snug text-white line-clamp-1"
+                >
+                  {activeGame.title}
+                </h3>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {(isHovered || !isInView) && deckLength > 1 && (
+                    <span className="text-[10px] font-medium text-[#00F0FF]/80">Paused</span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleDismiss(activeGame.igdbId)}
+                    title="Hide recommendation"
+                    aria-label={`Hide ${activeGame.title}`}
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/[0.1] bg-[#090612]/70 text-slate-400 hover:border-[#FF2E97]/60 hover:bg-[#FF2E97]/15 hover:text-[#FF4DA6] transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Badges Row: Release Date, Platforms, Rating / Hype, Genres */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {releaseLabel && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/35 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#FFD8A8]">
+                    <Calendar className="w-2.5 h-2.5" />
+                    <span>{releaseLabel}</span>
+                  </span>
+                )}
+
+                <span className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.1] bg-[#090612]/70 px-1.5 py-0.5">
+                  {activeGame.platforms.map((platform) => (
+                    <PlatformIcon key={platform} platform={platform} size="sm" />
+                  ))}
+                </span>
+
+                {activeGame.totalRating !== null && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0.5 text-[10.5px] font-bold text-[#9CF7FF] tabular-nums">
+                    <Star className="w-2.5 h-2.5 fill-[#00F0FF] text-[#00F0FF]" />
+                    <span>{activeGame.totalRating}</span>
+                  </span>
+                )}
+
+                {activeGame.hypes !== null && activeGame.hypes > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-pink-100 tabular-nums">
+                    <Flame className="w-2.5 h-2.5 text-[#FF4DA6]" />
+                    <span>{activeGame.hypes} Hype</span>
+                  </span>
+                )}
+
+                {(activeGame.genres ?? []).slice(0, 3).map((genre) => (
+                  <span
+                    key={genre}
+                    className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-slate-300"
+                  >
+                    {formatGenreLabel(genre)}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Middle: Clamped About Summary */}
+            <p className="line-clamp-2 text-xs leading-relaxed text-slate-300">
+              {activeGame.summary?.trim() ||
+                'No synopsis available from IGDB yet — add it to your library to view trailers and custom notes.'}
+            </p>
+
+            {/* Bottom: Action Button + Reset Hidden + Subtle Prev / Next Navigation */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {isUpcomingGame ? (
+                  <button
+                    type="button"
+                    onClick={() => handleQuickAdd(activeGame, 'upcoming')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF9F43]/45 bg-[#FF9F43]/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-[#FF9F43]/35 transition-colors"
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Add to Upcoming</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleQuickAdd(activeGame, 'in_queue')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF2E97]/45 bg-[#FF2E97]/20 px-2.5 py-1 text-[11px] font-semibold text-pink-100 hover:bg-[#FF2E97]/35 transition-colors"
+                  >
+                    <ListPlus className="w-3.5 h-3.5" />
+                    <span>Add to Queue</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onSelectRecommended?.(activeGame)}
+                  aria-pressed={selectedRecommendedIgdbId === activeGame.igdbId}
+                  title="Preview on right panel"
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                    selectedRecommendedIgdbId === activeGame.igdbId
+                      ? 'border-[#00F0FF]/80 bg-[#00F0FF]/25 text-white shadow-[0_0_12px_rgba(0,240,255,0.25)]'
+                      : 'border-[#00F0FF]/40 bg-[#00F0FF]/15 text-[#9CF7FF] hover:bg-[#00F0FF]/30'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Preview</span>
+                </button>
+              </div>
+
+              <div className="inline-flex items-center gap-1.5">
+                {dismissedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onResetDismissed}
+                    title="Restore all dismissed recommended games"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/35 bg-[#FF2E97]/15 px-2 py-0.5 text-[10px] font-medium text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    <span>Reset hidden ({dismissedIds.length})</span>
+                  </button>
+                )}
+
+                {deckLength > 1 && (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => advance(-1)}
+                      title="Previous recommendation"
+                      aria-label="Previous recommendation"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="min-w-[38px] text-center text-[10.5px] font-medium text-slate-400 tabular-nums">
+                      {safeIndex + 1} / {deckLength}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => advance(1)}
+                      title="Next recommendation"
+                      aria-label="Next recommendation"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
