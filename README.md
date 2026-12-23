@@ -2,6 +2,8 @@
 
 VaultPlay is a sleek, dark-mode personal video game tracker available as both a web app and a portable Windows desktop executable (`VaultPlay.exe`). Track your backlog with `3:4` portrait box art, embedded trailers, platform badges, sentiment ratings, and a rotating IGDB recommendations spotlight—all backed by local JSON persistence and server-side Twitch/IGDB auth.
 
+<img width="1534" height="900" alt="Screenshot" src="https://github.com/user-attachments/assets/b74f0a70-fec9-456a-8335-4d30dea42861" />
+
 ## Features
 
 - **Status Lanes & Backlog Organization** — Organize games across **Now Playing**, **In Queue**, **Upcoming**, **Completed** (with a Platinum / 100% `🏆` toggle), and a collapsible **Paused / Dropped** lane. Lanes automatically collapse past 6 games and include per-category sorting (Manual, Name A–Z / Z–A, Year Newest / Oldest).
