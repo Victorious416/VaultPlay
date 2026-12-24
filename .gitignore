@@ -5,5 +5,6 @@ release
 .env
 .env.*
 !.env.example
-data/*.json
+data/
+data/vaultplay-library.json
 VaultPlay-data/

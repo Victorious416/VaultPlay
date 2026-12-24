@@ -187,7 +187,9 @@ export function SettingsModal({
             <p className="text-xs text-slate-400">
               Your library persists locally on the server in{' '}
               <code className="text-slate-300 break-all">
-                {activeDataDir ? `${activeDataDir}\\library.json` : 'data/library.json'}
+                {activeDataDir
+                  ? `${activeDataDir.replace(/[\\/]+$/, '')}${activeDataDir.includes('\\') ? '\\' : '/'}vaultplay-library.json`
+                  : 'data/vaultplay-library.json'}
               </code>{' '}
               and syncs with browser storage.
             </p>
@@ -199,7 +201,7 @@ export function SettingsModal({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-white/[0.1] transition-colors"
               >
                 <Download className="w-3.5 h-3.5 text-[#00F0FF]" />
-                <span>Export Library (.json)</span>
+                <span>Export JSON</span>
               </button>
 
               <button
@@ -208,7 +210,7 @@ export function SettingsModal({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-white/[0.1] transition-colors"
               >
                 <Upload className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Import Library (.json)</span>
+                <span>Import JSON</span>
               </button>
               <input
                 ref={fileInputRef}

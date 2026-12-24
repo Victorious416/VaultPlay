@@ -12,7 +12,52 @@ import {
   type Sentiment,
   type UserPreferences,
 } from '../shared/types.js';
-import { createInitialLibraryState, createSeedGames } from './seedData.js';
+import { cleanAbsoluteDir } from './runtimePaths.js';
+import { createSeedGames } from './seedData.js';
+
+function normalizeStorageDir(dataDir: string): string {
+  return cleanAbsoluteDir(dataDir) ?? dataDir;
+}
+
+export const LIBRARY_FILENAME = 'vaultplay-library.json';
+
+export function createEmptyLibraryState(): LibraryState {
+  return {
+    version: 1,
+    seeded: false,
+    games: [],
+    preferences: {
+      pausedColumnCollapsed: false,
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+const WINDOWS_LOCK_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function getErrorCode(err: unknown): string | undefined {
+  return err && typeof err === 'object' && 'code' in err
+    ? String((err as { code?: unknown }).code)
+    : undefined;
+}
+
+async function renameAtomic(tmpPath: string, targetPath: string): Promise<void> {
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await fs.rename(tmpPath, targetPath);
+      return;
+    } catch (err) {
+      const code = getErrorCode(err);
+      if (attempt < maxAttempts && code && WINDOWS_LOCK_ERRORS.has(code)) {
+        await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+        continue;
+      }
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+}
 
 const VALID_STATUSES = new Set<GameStatus>(GAME_STATUSES.map((s) => s.key));
 const VALID_PLATFORMS = new Set<PlatformKey>(PLATFORMS.map((p) => p.key));
@@ -189,15 +234,19 @@ export class LibraryStorage {
   private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(dataDir: string) {
-    this.filePath = path.join(dataDir, 'library.json');
+    this.filePath = path.join(normalizeStorageDir(dataDir), LIBRARY_FILENAME);
   }
 
   setDataDir(dataDir: string): void {
-    this.filePath = path.join(dataDir, 'library.json');
+    this.filePath = path.join(normalizeStorageDir(dataDir), LIBRARY_FILENAME);
   }
 
   getDataDir(): string {
     return path.dirname(this.filePath);
+  }
+
+  getFilePath(): string {
+    return this.filePath;
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -209,27 +258,73 @@ export class LibraryStorage {
     return next;
   }
 
+  private async readExistingOrEmpty(): Promise<LibraryState> {
+    try {
+      const raw = await fs.readFile(this.filePath, 'utf8');
+      if (!raw.trim()) {
+        return createEmptyLibraryState();
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      return sanitizeLibraryPayload(parsed);
+    } catch (err) {
+      if (getErrorCode(err) === 'ENOENT') {
+        return createEmptyLibraryState();
+      }
+      throw err;
+    }
+  }
+
   private async writeStateToDisk(state: LibraryState): Promise<LibraryState> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+    const dir = path.dirname(this.filePath);
+    await fs.mkdir(dir, { recursive: true });
     const normalized: LibraryState = {
       ...state,
       version: 1,
       games: normalizeColumnOrders(state.games),
       updatedAt: new Date().toISOString(),
     };
-    await fs.writeFile(this.filePath, JSON.stringify(normalized, null, 2), 'utf8');
+    const json = `${JSON.stringify(normalized, null, 2)}\n`;
+    const tmpPath = path.join(
+      dir,
+      `.${LIBRARY_FILENAME}.${process.pid}.${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`
+    );
+
+    const handle = await fs.open(tmpPath, 'w');
+    try {
+      await handle.writeFile(json, 'utf8');
+      await handle.sync();
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+    await handle.close();
+
+    await renameAtomic(tmpPath, this.filePath);
     return normalized;
   }
 
   async getLibrary(): Promise<LibraryState> {
     return this.enqueue(async () => {
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
+      return this.readExistingOrEmpty();
+    });
+  }
+
+  async ensureInitialized(): Promise<LibraryState> {
+    return this.enqueue(async () => {
+      await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       try {
         const raw = await fs.readFile(this.filePath, 'utf8');
-        const parsed = JSON.parse(raw) as unknown;
-        return sanitizeLibraryPayload(parsed);
-      } catch {
-        const initial = createInitialLibraryState();
-        return this.writeStateToDisk(initial);
+        if (!raw.trim()) {
+          return this.writeStateToDisk(createEmptyLibraryState());
+        }
+        return sanitizeLibraryPayload(JSON.parse(raw));
+      } catch (err) {
+        if (getErrorCode(err) === 'ENOENT') {
+          return this.writeStateToDisk(createEmptyLibraryState());
+        }
+        throw err;
       }
     });
   }
@@ -243,13 +338,7 @@ export class LibraryStorage {
 
   async clearSampleData(): Promise<LibraryState> {
     return this.enqueue(async () => {
-      let current: LibraryState;
-      try {
-        const raw = await fs.readFile(this.filePath, 'utf8');
-        current = sanitizeLibraryPayload(JSON.parse(raw));
-      } catch {
-        current = createInitialLibraryState();
-      }
+      const current = await this.readExistingOrEmpty();
       const remaining = current.games.filter((g) => !g.isSample);
       return this.writeStateToDisk({
         ...current,
@@ -261,13 +350,7 @@ export class LibraryStorage {
 
   async restoreSampleData(): Promise<LibraryState> {
     return this.enqueue(async () => {
-      let current: LibraryState;
-      try {
-        const raw = await fs.readFile(this.filePath, 'utf8');
-        current = sanitizeLibraryPayload(JSON.parse(raw));
-      } catch {
-        current = createInitialLibraryState();
-      }
+      const current = await this.readExistingOrEmpty();
       const existingIds = new Set(current.games.map((g) => g.id));
       const seedsToAdd = createSeedGames().filter((s) => !existingIds.has(s.id));
       const merged = [...current.games];

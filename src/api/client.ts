@@ -37,9 +37,9 @@ export const apiClient = {
     return requestJson<LibraryState>('/api/library');
   },
 
-  saveLibrary(state: LibraryState): Promise<LibraryState> {
+  saveLibrary(state: unknown): Promise<LibraryState> {
     return requestJson<LibraryState>('/api/library', {
-      method: 'PUT',
+      method: 'POST',
       body: JSON.stringify(state),
     });
   },

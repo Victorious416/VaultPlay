@@ -1,6 +1,7 @@
 import fsSync from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
 import express, { type Express } from 'express';
 import type {
   IgdbStatusResponse,
@@ -15,17 +16,44 @@ import { CheapSharkProvider } from './providers/cheapSharkProvider.js';
 import { IgdbProvider } from './providers/igdbProvider.js';
 import { RecommendationsService } from './providers/recommendationsService.js';
 import { CatalogSearchService } from './providers/searchService.js';
-import { LibraryStorage } from './storage.js';
+import { resolveDataDir, resolveRuntimeBaseDir } from './runtimePaths.js';
+import { LIBRARY_FILENAME, LibraryStorage } from './storage.js';
 import { TwitchTokenManager, type FetchLike } from './twitchAuth.js';
 
-function resolveDefaultDataDir(): string {
-  if (typeof __dirname !== 'undefined') {
-    return path.resolve(__dirname, '..', 'data');
-  }
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'data');
+function resolveFallbackDataDir(): string {
+  const moduleDir =
+    typeof __dirname !== 'undefined'
+      ? __dirname
+      : path.dirname(fileURLToPath(import.meta.url));
+  const isPackaged = Boolean(
+    process.env.PORTABLE_EXECUTABLE_DIR?.trim() ||
+      process.env.PORTABLE_EXECUTABLE_FILE?.trim() ||
+      moduleDir.includes('app.asar')
+  );
+  const baseDir = resolveRuntimeBaseDir({
+    isPackaged,
+    execPath: process.execPath,
+    moduleDir,
+    env: process.env,
+  });
+  return resolveDataDir(baseDir, process.env);
 }
 
-const DEFAULT_DATA_DIR = resolveDefaultDataDir();
+const ALLOWED_ORIGIN_PATTERNS = [
+  /^https?:\/\/localhost(?::\d+)?$/i,
+  /^http:\/\/127\.0\.0\.1(?::\d+)?$/i,
+  /^http:\/\/\[::1\](?::\d+)?$/i,
+  /^http:\/\/10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?$/,
+  /^http:\/\/192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?$/,
+  /^http:\/\/172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?::\d+)?$/,
+  /^capacitor:\/\/localhost$/i,
+  /^ionic:\/\/localhost$/i,
+  /^app:\/\/.+$/i,
+];
+
+function isAllowedCorsOrigin(origin: string): boolean {
+  return ALLOWED_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin));
+}
 
 export interface StorageChoicesOption {
   portableDataDir: string;
@@ -34,22 +62,28 @@ export interface StorageChoicesOption {
 
 export interface ApiAppOptions {
   dataDir?: string;
+  envPath?: string;
   storageChoices?: StorageChoicesOption;
   fetchFn?: FetchLike;
 }
 
 export function hasStoredDataInDir(dir: string): boolean {
   return (
+    fsSync.existsSync(path.join(dir, LIBRARY_FILENAME)) ||
     fsSync.existsSync(path.join(dir, 'library.json')) ||
     fsSync.existsSync(path.join(dir, 'igdb-config.json'))
   );
 }
 
 export function createApiApp(options: ApiAppOptions = {}): Express {
+  if (options.envPath) {
+    dotenv.config({ path: options.envPath });
+  }
+
   const storageChoices = options.storageChoices;
   let needsStorageChoice = false;
   let activeStorageMode: StorageLocationMode = 'custom';
-  let activeDataDir = options.dataDir ?? DEFAULT_DATA_DIR;
+  let activeDataDir = options.dataDir ?? resolveFallbackDataDir();
 
   if (storageChoices) {
     if (hasStoredDataInDir(storageChoices.portableDataDir)) {
@@ -86,6 +120,25 @@ export function createApiApp(options: ApiAppOptions = {}): Express {
   const previewCache = new TtlCache<PreviewMediaResponse>(30 * 60 * 1000, 200);
 
   const app = express();
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin.length > 0) {
+      if (isAllowedCorsOrigin(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        if (req.method === 'OPTIONS') {
+          res.sendStatus(204);
+          return;
+        }
+      } else if (req.method === 'OPTIONS') {
+        res.sendStatus(403);
+        return;
+      }
+    }
+    next();
+  });
   app.use(express.json({ limit: '4mb' }));
 
   async function buildStatusResponse(): Promise<IgdbStatusResponse> {
@@ -154,8 +207,8 @@ export function createApiApp(options: ApiAppOptions = {}): Express {
       tokenManager.resetStatus();
       searchService.clearCache();
 
-      // Create the chosen folder and seed library.json immediately so future launches detect it
-      await storage.getLibrary();
+      // Create the chosen folder and initialize vaultplay-library.json so future launches detect it
+      await storage.ensureInitialized();
 
       const setupStatus = await buildSetupStatusResponse();
       res.json(setupStatus);
@@ -177,7 +230,7 @@ export function createApiApp(options: ApiAppOptions = {}): Express {
     }
   });
 
-  app.put('/library', async (req, res) => {
+  const handleSaveLibrary: express.RequestHandler = async (req, res) => {
     if (needsStorageChoice) {
       res.status(409).json({ error: 'Storage location not selected yet.' });
       return;
@@ -186,9 +239,14 @@ export function createApiApp(options: ApiAppOptions = {}): Express {
       const saved = await storage.saveLibrary(req.body);
       res.json(saved);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid library payload' });
+      const message = err instanceof Error ? err.message : 'Failed to save library';
+      const statusCode = message.startsWith('Invalid library JSON payload') ? 400 : 500;
+      res.status(statusCode).json({ error: message });
     }
-  });
+  };
+
+  app.post('/library', handleSaveLibrary);
+  app.put('/library', handleSaveLibrary);
 
   app.post('/library/clear-samples', async (_req, res) => {
     if (needsStorageChoice) {

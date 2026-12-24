@@ -82,6 +82,8 @@ export function sortGamesForCategory(
 
 const LOCAL_STORAGE_KEY = 'game_tracker_library_v1';
 
+export const SAVE_DEBOUNCE_MS = 400;
+
 const DEFAULT_LIBRARY_STATE: LibraryState = {
   version: 1,
   seeded: false,
@@ -195,6 +197,16 @@ export function useLibrary(enabled = true) {
 
   const pendingSaveRef = useRef<LibraryState | null>(null);
   const isSavingRef = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasMigratedRef = useRef(false);
+
+  const cancelPendingSave = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingSaveRef.current = null;
+  }, []);
 
   const flushSaveQueue = useCallback(async () => {
     if (isSavingRef.current) return;
@@ -205,7 +217,9 @@ export function useLibrary(enabled = true) {
         pendingSaveRef.current = null;
         try {
           const saved = await apiClient.saveLibrary(nextToSave);
-          writeLocalStorageState(saved);
+          if (pendingSaveRef.current === null) {
+            writeLocalStorageState(saved);
+          }
           setSyncError(null);
         } catch (err) {
           setSyncError(err instanceof Error ? err.message : 'Offline — saved locally in browser');
@@ -227,7 +241,13 @@ export function useLibrary(enabled = true) {
         };
         writeLocalStorageState(normalized);
         pendingSaveRef.current = normalized;
-        void flushSaveQueue();
+        if (debounceTimerRef.current !== null) {
+          clearTimeout(debounceTimerRef.current);
+        }
+        debounceTimerRef.current = setTimeout(() => {
+          debounceTimerRef.current = null;
+          void flushSaveQueue();
+        }, SAVE_DEBOUNCE_MS);
         return normalized;
       });
     },
@@ -235,23 +255,91 @@ export function useLibrary(enabled = true) {
   );
 
   useEffect(() => {
+    const flushOnUnload = () => {
+      if (!pendingSaveRef.current) return;
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      const payload = JSON.stringify(pendingSaveRef.current);
+      pendingSaveRef.current = null;
+
+      let queued = false;
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          const blob = new Blob([payload], { type: 'application/json' });
+          queued = navigator.sendBeacon('/api/library', blob);
+        } catch {
+          queued = false;
+        }
+      }
+      if (!queued && typeof fetch === 'function') {
+        void fetch('/api/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    };
+
+    window.addEventListener('pagehide', flushOnUnload);
+    window.addEventListener('beforeunload', flushOnUnload);
+    return () => {
+      window.removeEventListener('pagehide', flushOnUnload);
+      window.removeEventListener('beforeunload', flushOnUnload);
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!enabled) {
       return;
     }
     let active = true;
+    const cachedLocal = readLocalStorageState();
+
     apiClient
       .getLibrary()
-      .then((serverState) => {
-        if (!active) return;
+      .then(async (serverState) => {
+        if (!active || pendingSaveRef.current !== null) return;
+
+        if (
+          serverState.games.length === 0 &&
+          cachedLocal &&
+          cachedLocal.games.length > 0 &&
+          !hasMigratedRef.current
+        ) {
+          hasMigratedRef.current = true;
+          setLibrary(cachedLocal);
+          try {
+            const migrated = await apiClient.saveLibrary(cachedLocal);
+            if (!active || pendingSaveRef.current !== null) return;
+            setLibrary(migrated);
+            writeLocalStorageState(migrated);
+            setSyncError(null);
+          } catch (err) {
+            if (!active) return;
+            setSyncError(
+              err instanceof Error
+                ? `Could not migrate local library (${err.message}) — kept safely in browser storage.`
+                : 'Could not migrate local library — kept safely in browser storage.'
+            );
+          }
+          return;
+        }
+
         setLibrary(serverState);
         writeLocalStorageState(serverState);
         setSyncError(null);
       })
       .catch(() => {
         if (!active) return;
-        const cached = readLocalStorageState();
-        if (cached) {
-          setLibrary(cached);
+        if (cachedLocal) {
+          setLibrary(cachedLocal);
         }
         setSyncError('Backend unreachable — using local browser storage.');
       })
@@ -513,30 +601,36 @@ export function useLibrary(enabled = true) {
   );
 
   const clearSampleData = useCallback(async () => {
+    cancelPendingSave();
     try {
       const updated = await apiClient.clearSampleData();
       setLibrary(updated);
       writeLocalStorageState(updated);
+      setSyncError(null);
     } catch {
       persistState((prev) => ({
         ...prev,
         games: prev.games.filter((g) => !g.isSample),
       }));
     }
-  }, [persistState]);
+  }, [cancelPendingSave, persistState]);
 
   const restoreSampleData = useCallback(async () => {
+    cancelPendingSave();
     const updated = await apiClient.restoreSampleData();
     setLibrary(updated);
     writeLocalStorageState(updated);
-  }, []);
+    setSyncError(null);
+  }, [cancelPendingSave]);
 
   const importLibraryJson = useCallback(async (payload: unknown) => {
-    const updated = await apiClient.importLibrary(payload);
+    cancelPendingSave();
+    const updated = await apiClient.saveLibrary(payload);
     setLibrary(updated);
     writeLocalStorageState(updated);
+    setSyncError(null);
     return updated;
-  }, []);
+  }, [cancelPendingSave]);
 
   const exportLibraryJson = useCallback(() => {
     const dataStr = JSON.stringify(library, null, 2);

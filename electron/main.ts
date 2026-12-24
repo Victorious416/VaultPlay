@@ -5,6 +5,11 @@ import dotenv from 'dotenv';
 import { app, BrowserWindow, Menu, nativeTheme, screen, shell } from 'electron';
 import express from 'express';
 import { createApiApp } from '../server/app.js';
+import {
+  resolveDataDir,
+  resolveEnvFilePath,
+  resolveRuntimeBaseDir,
+} from '../server/runtimePaths.js';
 
 // Allow muted trailer showcase to autoplay immediately in Electron
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -12,32 +17,45 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 let mainWindow: BrowserWindow | null = null;
 let server: http.Server | null = null;
 
-function resolvePortableRoot(): string {
-  if (process.env.PORTABLE_EXECUTABLE_DIR) {
-    return process.env.PORTABLE_EXECUTABLE_DIR;
-  }
-  if (app.isPackaged) {
-    return path.dirname(process.execPath);
-  }
-  return app.getAppPath();
+async function listenOnPort(httpServer: http.Server, port: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      httpServer.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      httpServer.off('error', onError);
+      resolve();
+    };
+    httpServer.once('error', onError);
+    httpServer.once('listening', onListening);
+    httpServer.listen(port, '127.0.0.1');
+  });
 }
 
 async function startEmbeddedServer(
-  storageChoices: { portableDataDir: string; appDataDir: string },
+  dataDir: string,
+  envPath: string,
   distDir: string
 ): Promise<number> {
   const expressApp = express();
-  expressApp.use('/api', createApiApp({ storageChoices }));
+  expressApp.use('/api', createApiApp({ dataDir, envPath }));
   expressApp.use(express.static(distDir));
   expressApp.get('*', (_req, res) => {
     res.sendFile(path.join(distDir, 'index.html'));
   });
 
   const httpServer = http.createServer(expressApp);
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(0, '127.0.0.1', () => resolve());
-  });
+  const preferredPort = Number(process.env.PORT) || 3001;
+  try {
+    await listenOnPort(httpServer, preferredPort);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EADDRINUSE') {
+      throw err;
+    }
+    await listenOnPort(httpServer, 0);
+  }
   server = httpServer;
 
   const addr = httpServer.address() as AddressInfo;
@@ -114,16 +132,20 @@ if (!gotSingleInstanceLock) {
     nativeTheme.themeSource = 'dark';
     Menu.setApplicationMenu(null);
 
-    const portableRoot = resolvePortableRoot();
-    dotenv.config({ path: path.join(portableRoot, '.env') });
+    const baseDir = resolveRuntimeBaseDir({
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+      appPath: app.getAppPath(),
+      moduleDir: typeof __dirname !== 'undefined' ? __dirname : undefined,
+      env: process.env,
+    });
+    const resolvedEnvPath = resolveEnvFilePath(baseDir, { isPackaged: app.isPackaged });
+    dotenv.config({ path: resolvedEnvPath });
 
-    const portableDataDir = app.isPackaged
-      ? path.join(portableRoot, 'VaultPlay-data')
-      : path.resolve(app.getAppPath(), 'data');
-    const appDataDir = path.join(app.getPath('appData'), 'VaultPlay', 'data');
+    const dataDir = resolveDataDir(baseDir, process.env);
     const distDir = path.join(app.getAppPath(), 'dist');
 
-    const port = await startEmbeddedServer({ portableDataDir, appDataDir }, distDir);
+    const port = await startEmbeddedServer(dataDir, resolvedEnvPath, distDir);
     createMainWindow(port);
   }).catch((err) => {
     console.error('Failed to launch VaultPlay:', err);

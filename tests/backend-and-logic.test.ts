@@ -14,7 +14,13 @@ import {
   RecommendationsService,
 } from '../server/providers/recommendationsService.js';
 import { CatalogSearchService } from '../server/providers/searchService.js';
-import { LibraryStorage } from '../server/storage.js';
+import {
+  cleanAbsoluteDir,
+  resolveDataDir,
+  resolveEnvFilePath,
+  resolveRuntimeBaseDir,
+} from '../server/runtimePaths.js';
+import { LIBRARY_FILENAME, LibraryStorage } from '../server/storage.js';
 import { TwitchTokenManager, type FetchLike } from '../server/twitchAuth.js';
 import type { GameItem, RecommendedGame } from '../shared/types.js';
 import { moveOrReorderGames, sortGamesForCategory } from '../src/hooks/useLibrary.js';
@@ -45,19 +51,29 @@ afterEach(async () => {
   }
 });
 
-describe('1. Seed & Persistence (LibraryStorage)', () => {
-  it('seeds 5 sample games across all 5 statuses and persists updates, notes, preferences, and clearSampleData', async () => {
-    const dataDir = await makeTempDir();
+describe('1. Persistence & Atomic Writes (LibraryStorage)', () => {
+  it('returns an empty default state when missing, auto-creates dataDir, seeds via restoreSampleData, and writes atomically to vaultplay-library.json', async () => {
+    const parentDir = await makeTempDir();
+    const dataDir = path.join(parentDir, 'nested-data');
     const storage1 = new LibraryStorage(dataDir);
 
-    const initial = await storage1.getLibrary();
-    expect(initial.games).toHaveLength(5);
-    expect(new Set(initial.games.map((g) => g.status))).toEqual(
+    expect(storage1.getFilePath()).toBe(path.join(dataDir, LIBRARY_FILENAME));
+
+    const empty = await storage1.getLibrary();
+    expect(empty.version).toBe(1);
+    expect(empty.seeded).toBe(false);
+    expect(empty.games).toEqual([]);
+    expect(await fs.readdir(dataDir)).toEqual([]);
+
+    const seeded = await storage1.restoreSampleData();
+    expect(seeded.games).toHaveLength(5);
+    expect(new Set(seeded.games.map((g) => g.status))).toEqual(
       new Set(['now_playing', 'in_queue', 'upcoming', 'completed', 'paused_dropped'])
     );
-    expect(initial.games.find((g) => g.id === 'seed-zelda-totk')?.platinumed).toBe(true);
+    expect(seeded.games.find((g) => g.id === 'seed-zelda-totk')?.platinumed).toBe(true);
+    expect(await fs.readdir(dataDir)).toEqual([LIBRARY_FILENAME]);
 
-    const updatedGames = initial.games.map((g) =>
+    const updatedGames = seeded.games.map((g) =>
       g.id === 'seed-hades-ii'
         ? {
             ...g,
@@ -69,12 +85,12 @@ describe('1. Seed & Persistence (LibraryStorage)', () => {
         : g
     );
     await storage1.saveLibrary({
-      ...initial,
+      ...seeded,
       games: updatedGames,
-    preferences: {
-      pausedColumnCollapsed: true,
-      categorySorts: { completed: 'year_desc', in_queue: 'name_asc' },
-    },
+      preferences: {
+        pausedColumnCollapsed: true,
+        categorySorts: { completed: 'year_desc', in_queue: 'name_asc' },
+      },
     });
 
     const storage2 = new LibraryStorage(dataDir);
@@ -122,6 +138,7 @@ describe('1. Seed & Persistence (LibraryStorage)', () => {
     expect(imported.games[1].id).toBe('custom-1');
     expect(imported.games[1].order).toBe(1);
     expect(imported.games.find((g) => g.id === 'custom-3')?.platinumed).toBe(true);
+    expect((await fs.readdir(dataDir)).filter((f) => f.endsWith('.tmp'))).toHaveLength(0);
   });
 });
 
@@ -579,7 +596,7 @@ describe('8. Clean-Launch Storage Selection & Setup API', () => {
       expect(chosenJson.activeDataDir).toBe(appDataDir);
 
       expect(await fs.readdir(portableDataDir)).toHaveLength(0);
-      expect(await fs.readdir(appDataDir)).toContain('library.json');
+      expect(await fs.readdir(appDataDir)).toContain(LIBRARY_FILENAME);
 
       const libAfter = await fetch(`${srv1.baseUrl}/library`);
       expect(libAfter.status).toBe(200);
@@ -627,7 +644,7 @@ describe('8. Clean-Launch Storage Selection & Setup API', () => {
       expect(chosenJson.activeStorageMode).toBe('portable');
       expect(chosenJson.activeDataDir).toBe(portableDataDir);
 
-      expect(await fs.readdir(portableDataDir)).toContain('library.json');
+      expect(await fs.readdir(portableDataDir)).toContain(LIBRARY_FILENAME);
       expect(await fs.readdir(appDataDir)).toHaveLength(0);
     } finally {
       await srv1.close();
@@ -1152,5 +1169,324 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
     // avoidFirstId prevents repeating the current card
     const avoidDeck = buildSmartSpotlightDeck(mixedPool, lightLib, smartDeckLight[0], () => 0, nowMs);
     expect(avoidDeck[0]).not.toBe(smartDeckLight[0]);
+  });
+});
+
+describe('11. Shared vaultplay-library.json API (GET/POST, Atomic Write, Validation & Local CORS)', () => {
+  async function startTestServer(dataDir: string): Promise<{
+    baseUrl: string;
+    close: () => Promise<void>;
+  }> {
+    const app = createApiApp({ dataDir });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    return {
+      baseUrl: `http://127.0.0.1:${port}`,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  it('auto-creates missing data dir, returns empty default on GET, validates & atomically persists POST, and serializes concurrent writes', async () => {
+    const parentDir = await makeTempDir();
+    const dataDir = path.join(parentDir, 'shared-data');
+    const srv = await startTestServer(dataDir);
+
+    try {
+      const initialRes = await fetch(`${srv.baseUrl}/library`);
+      expect(initialRes.status).toBe(200);
+      const initialJson = (await initialRes.json()) as {
+        version: number;
+        seeded: boolean;
+        games: GameItem[];
+      };
+      expect(initialJson.version).toBe(1);
+      expect(initialJson.seeded).toBe(false);
+      expect(initialJson.games).toEqual([]);
+      expect(await fs.readdir(dataDir)).toEqual([]);
+
+      // Invalid payload rejected with 400 without creating vaultplay-library.json
+      const badRes = await fetch(`${srv.baseUrl}/library`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notGames: true }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(await fs.readdir(dataDir)).toEqual([]);
+
+      // Concurrent POST requests serialize cleanly with zero leftover .tmp files
+      const writes = Array.from({ length: 6 }, (_, i) =>
+        fetch(`${srv.baseUrl}/library`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            version: 1,
+            seeded: true,
+            games: [
+              {
+                id: `shared-${i}`,
+                title: `Shared Game ${i}`,
+                status: 'in_queue',
+                order: 0,
+                platforms: ['pc'],
+              },
+            ],
+            preferences: { pausedColumnCollapsed: false },
+          }),
+        })
+      );
+      const responses = await Promise.all(writes);
+      expect(responses.every((r) => r.status === 200)).toBe(true);
+
+      const files = await fs.readdir(dataDir);
+      expect(files).toEqual([LIBRARY_FILENAME]);
+
+      const onDisk = JSON.parse(
+        await fs.readFile(path.join(dataDir, LIBRARY_FILENAME), 'utf8')
+      ) as { games: GameItem[] };
+      expect(onDisk.games).toHaveLength(1);
+      expect(onDisk.games[0].title).toBe('Shared Game 5');
+
+      // Corrupt non-empty file returns 500 instead of silently returning empty games[]
+      await fs.writeFile(path.join(dataDir, LIBRARY_FILENAME), '{corrupt', 'utf8');
+      const corruptRes = await fetch(`${srv.baseUrl}/library`);
+      expect(corruptRes.status).toBe(500);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('allows local, LAN, Android emulator, and WebView CORS origins while rejecting arbitrary external origins', async () => {
+    const dataDir = await makeTempDir();
+    const srv = await startTestServer(dataDir);
+
+    try {
+      for (const origin of [
+        'http://localhost:5173',
+        'http://127.0.0.1:3001',
+        'http://10.0.2.2:8080',
+        'http://192.168.1.50:3000',
+        'capacitor://localhost',
+      ]) {
+        const preflight = await fetch(`${srv.baseUrl}/library`, {
+          method: 'OPTIONS',
+          headers: { Origin: origin },
+        });
+        expect(preflight.status).toBe(204);
+        expect(preflight.headers.get('access-control-allow-origin')).toBe(origin);
+      }
+
+      const evilPreflight = await fetch(`${srv.baseUrl}/library`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      expect(evilPreflight.status).toBe(403);
+      expect(evilPreflight.headers.get('access-control-allow-origin')).toBeNull();
+
+      const evilGet = await fetch(`${srv.baseUrl}/library`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      expect(evilGet.headers.get('access-control-allow-origin')).toBeNull();
+    } finally {
+      await srv.close();
+    }
+  });
+});
+
+describe('12. Packaged Portable vs Dev Runtime Path & .env Resolution', () => {
+  it('resolves portable NSIS, unpacked exe, dev repo root, and rejects bogus C:\\ / rootless data paths', () => {
+    const portableDir = 'D:\\Apps\\VaultPlay';
+    const portableExe = 'D:\\Apps\\VaultPlay\\VaultPlay.exe';
+    const tempDir = 'C:\\Users\\Tester\\AppData\\Local\\Temp';
+    const extractedExe = `${tempDir}\\2xyz\\VaultPlay.exe`;
+
+    const existingPortable = new Set([
+      portableDir,
+      portableExe,
+      `${portableDir}\\.env`,
+    ]);
+
+    // 1. NSIS portable exe extracted to %TEMP%: resolves to outer exe dir, NOT %TEMP% or C:\
+    const nsisBase = resolveRuntimeBaseDir({
+      isPackaged: true,
+      execPath: extractedExe,
+      env: {
+        PORTABLE_EXECUTABLE_DIR: portableDir,
+        PORTABLE_EXECUTABLE_FILE: portableExe,
+        PORTABLE_EXECUTABLE_APP_FILENAME: 'VaultPlay.exe',
+      },
+      tempDirs: [tempDir],
+      existsSync: (p) => existingPortable.has(p),
+      platform: 'win32',
+    });
+    expect(nsisBase).toBe(portableDir);
+    expect(resolveEnvFilePath(nsisBase, { isPackaged: true, existsSync: (p) => existingPortable.has(p), platform: 'win32' })).toBe(
+      `${portableDir}\\.env`
+    );
+    expect(resolveDataDir(nsisBase, {}, 'win32')).toBe(`${portableDir}\\data`);
+
+    // 2. Unpacked exe without portable env vars: uses path.dirname(process.execPath)
+    const unpackedBase = resolveRuntimeBaseDir({
+      isPackaged: true,
+      execPath: portableExe,
+      env: {},
+      tempDirs: [tempDir],
+      existsSync: (p) => existingPortable.has(p),
+      platform: 'win32',
+    });
+    expect(unpackedBase).toBe(portableDir);
+
+    // 3. Bogus bare C:\ in PORTABLE_EXECUTABLE_DIR when exe is NOT in C:\ is ignored in favor of execDir
+    const bogusRootBase = resolveRuntimeBaseDir({
+      isPackaged: true,
+      execPath: portableExe,
+      env: {
+        PORTABLE_EXECUTABLE_DIR: 'C:\\',
+        PORTABLE_EXECUTABLE_APP_FILENAME: 'VaultPlay.exe',
+      },
+      tempDirs: [tempDir],
+      existsSync: (p) => p === 'C:\\' || existingPortable.has(p),
+      platform: 'win32',
+    });
+    expect(bogusRootBase).toBe(portableDir);
+
+    // 4. Rootless "\data" / "/data" or bare relative "data" never resolves to C:\data
+    expect(cleanAbsoluteDir('\\data', 'win32')).toBeNull();
+    expect(cleanAbsoluteDir('/data', 'win32')).toBeNull();
+    expect(cleanAbsoluteDir('C:', 'win32')).toBe('C:\\');
+    expect(resolveDataDir(portableDir, { VAULTPLAY_DATA_DIR: '\\data' }, 'win32')).toBe(
+      `${portableDir}\\data`
+    );
+    expect(resolveDataDir(portableDir, { VAULTPLAY_DATA_DIR: '/data' }, 'win32')).toBe(
+      `${portableDir}\\data`
+    );
+
+    // 5. Dev mode resolves to repo root
+    const repoRoot = 'D:\\Projects\\game-tracker';
+    const devBase = resolveRuntimeBaseDir({
+      isPackaged: false,
+      appPath: `${repoRoot}\\dist-electron`,
+      moduleDir: `${repoRoot}\\dist-electron`,
+      env: {},
+      existsSync: (p) => p === `${repoRoot}\\package.json`,
+      platform: 'win32',
+    });
+    expect(devBase).toBe(repoRoot);
+    expect(resolveEnvFilePath(devBase, { isPackaged: false, existsSync: () => true, platform: 'win32' })).toBe(
+      `${repoRoot}\\.env`
+    );
+    expect(resolveDataDir(devBase, {}, 'win32')).toBe(`${repoRoot}\\data`);
+
+    // 6. Packaged portable exe inside repo's release/ shares parent repo root .env and data/
+    const releaseDir = `${repoRoot}\\release`;
+    const releaseExe = `${releaseDir}\\VaultPlay.exe`;
+    const unpackedDir = `${releaseDir}\\win-unpacked`;
+    const unpackedExe = `${unpackedDir}\\VaultPlay.exe`;
+    const existingRepoRelease = new Set([
+      repoRoot,
+      `${repoRoot}\\package.json`,
+      `${repoRoot}\\.env`,
+      releaseDir,
+      releaseExe,
+      unpackedDir,
+      unpackedExe,
+    ]);
+
+    const inRepoPortableBase = resolveRuntimeBaseDir({
+      isPackaged: true,
+      execPath: extractedExe,
+      env: {
+        PORTABLE_EXECUTABLE_DIR: releaseDir,
+        PORTABLE_EXECUTABLE_FILE: releaseExe,
+        PORTABLE_EXECUTABLE_APP_FILENAME: 'VaultPlay.exe',
+      },
+      tempDirs: [tempDir],
+      existsSync: (p) => existingRepoRelease.has(p),
+      platform: 'win32',
+    });
+    expect(inRepoPortableBase).toBe(repoRoot);
+    expect(
+      resolveEnvFilePath(inRepoPortableBase, {
+        isPackaged: true,
+        existsSync: (p) => existingRepoRelease.has(p),
+        platform: 'win32',
+      })
+    ).toBe(`${repoRoot}\\.env`);
+    expect(resolveDataDir(inRepoPortableBase, {}, 'win32')).toBe(`${repoRoot}\\data`);
+
+    // 7. Unpacked exe inside repo's release/win-unpacked/ also resolves to parent repo root
+    const inRepoUnpackedBase = resolveRuntimeBaseDir({
+      isPackaged: true,
+      execPath: unpackedExe,
+      env: {},
+      tempDirs: [tempDir],
+      existsSync: (p) => existingRepoRelease.has(p),
+      platform: 'win32',
+    });
+    expect(inRepoUnpackedBase).toBe(repoRoot);
+    expect(resolveDataDir(inRepoUnpackedBase, {}, 'win32')).toBe(`${repoRoot}\\data`);
+
+    // 8. Standalone exe inside an unrelated release/ folder without parent package.json & .env stays local
+    const standaloneReleaseDir = 'D:\\Standalone\\release';
+    const standaloneReleaseExe = `${standaloneReleaseDir}\\VaultPlay.exe`;
+    const existingStandalone = new Set([standaloneReleaseDir, standaloneReleaseExe]);
+    const standaloneBase = resolveRuntimeBaseDir({
+      isPackaged: true,
+      execPath: extractedExe,
+      env: {
+        PORTABLE_EXECUTABLE_DIR: standaloneReleaseDir,
+        PORTABLE_EXECUTABLE_FILE: standaloneReleaseExe,
+        PORTABLE_EXECUTABLE_APP_FILENAME: 'VaultPlay.exe',
+      },
+      tempDirs: [tempDir],
+      existsSync: (p) => existingStandalone.has(p),
+      platform: 'win32',
+    });
+    expect(standaloneBase).toBe(standaloneReleaseDir);
+    expect(resolveDataDir(standaloneBase, {}, 'win32')).toBe(`${standaloneReleaseDir}\\data`);
+  });
+
+  it('loads .env from envPath inside createApiApp before initializing IGDB credentials', async () => {
+    const tempBase = await makeTempDir();
+    const envPath = path.join(tempBase, '.env');
+    const dataDir = path.join(tempBase, 'data');
+
+    const prevId = process.env.IGDB_CLIENT_ID;
+    const prevSecret = process.env.IGDB_CLIENT_SECRET;
+    delete process.env.IGDB_CLIENT_ID;
+    delete process.env.IGDB_CLIENT_SECRET;
+
+    await fs.writeFile(
+      envPath,
+      'IGDB_CLIENT_ID=portable_client_9999\nIGDB_CLIENT_SECRET=portable_secret_8888\n',
+      'utf8'
+    );
+
+    const app = createApiApp({ dataDir, envPath });
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/settings/status`);
+      expect(res.status).toBe(200);
+      const status = (await res.json()) as {
+        igdbConfigured: boolean;
+        credentialSource: string;
+        activeProvider: string;
+        maskedClientId: string;
+      };
+      expect(status.igdbConfigured).toBe(true);
+      expect(status.credentialSource).toBe('env');
+      expect(status.activeProvider).toBe('igdb');
+      expect(status.maskedClientId).toBe('port••••9999');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
+      else delete process.env.IGDB_CLIENT_ID;
+      if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
+      else delete process.env.IGDB_CLIENT_SECRET;
+    }
   });
 });
