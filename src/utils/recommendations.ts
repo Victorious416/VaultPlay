@@ -213,3 +213,59 @@ export function formatGenreLabel(raw: string): string {
       return trimmed;
   }
 }
+
+export const SPOTLIGHT_SWIPE_THRESHOLD_PX = 50;
+export const SPOTLIGHT_SWIPE_LOCK_PX = 8;
+
+export type SwipeAxisLock = 'undecided' | 'horizontal' | 'vertical';
+
+/**
+ * Determines whether a touch gesture has moved far enough to lock to a horizontal
+ * or vertical axis without hijacking normal vertical scrolling.
+ */
+export function detectSwipeAxis(
+  dx: number,
+  dy: number,
+  lockPx = SPOTLIGHT_SWIPE_LOCK_PX
+): SwipeAxisLock {
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (absX < lockPx && absY < lockPx) {
+    return 'undecided';
+  }
+  return absX > absY ? 'horizontal' : 'vertical';
+}
+
+/**
+ * Resolves a completed touch gesture into a spotlight slide action.
+ * Swipe left (`dx < 0`) advances to the next recommendation; swipe right goes previous.
+ */
+export function resolveSpotlightSwipeAction(
+  dx: number,
+  dy: number,
+  deckLength: number,
+  thresholdPx = SPOTLIGHT_SWIPE_THRESHOLD_PX
+): 'next' | 'prev' | null {
+  if (deckLength <= 1 || !Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return null;
+  }
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (absX <= absY || absX < thresholdPx) {
+    return null;
+  }
+  return dx < 0 ? 'next' : 'prev';
+}
+
+/**
+ * Applies subtle damping and clamping to the horizontal drag offset for tactile feedback.
+ */
+export function computeSpotlightDragOffset(
+  dx: number,
+  maxOffsetPx = 64,
+  damping = 0.42
+): number {
+  if (!Number.isFinite(dx)) return 0;
+  const scaled = dx * damping;
+  return Math.max(-maxOffsetPx, Math.min(maxOffsetPx, scaled));
+}

@@ -17,13 +17,18 @@ import type {
   RecommendationsResponse,
   RecommendedGame,
 } from '../../shared/types';
-import { apiClient } from '../api/client';
+import { API_BASE_URL_CHANGED_EVENT, apiClient } from '../api/client';
 import type { AddGameInput } from '../hooks/useLibrary';
 import {
+  SPOTLIGHT_SWIPE_THRESHOLD_PX,
   buildSmartSpotlightDeck,
+  computeSpotlightDragOffset,
+  detectSwipeAxis,
   filterEligibleRecommendations,
   formatGenreLabel,
   reconcileSpotlightDeck,
+  resolveSpotlightSwipeAction,
+  type SwipeAxisLock,
 } from '../utils/recommendations';
 import { isFutureRelease } from '../utils/releaseDate';
 import { GameCoverArt } from './GameCoverArt';
@@ -67,14 +72,36 @@ export function RecommendedShelf({
   const [transitionDir, setTransitionDir] = useState<TransitionDir>('fade');
   const [animNonce, setAnimNonce] = useState(0);
   const [isHovered, setIsHovered] = useState(false);
+  const [isTouching, setIsTouching] = useState(false);
+  const [dragOffsetX, setDragOffsetX] = useState(0);
   const [isInView, setIsInView] = useState(true);
 
   const sectionRef = useRef<HTMLElement>(null);
   const libraryGamesRef = useRef(libraryGames);
   const dismissedIdsRef = useRef(dismissedIds);
   const isHoveredRef = useRef(false);
+  const isTouchingRef = useRef(false);
   const isInViewRef = useRef(true);
   const elapsedMsRef = useRef(0);
+  const lastTouchTimeRef = useRef(0);
+  const suppressNextClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchSessionRef = useRef<{
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    axis: SwipeAxisLock;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (suppressClickTimerRef.current !== null) {
+        clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     libraryGamesRef.current = libraryGames;
@@ -138,6 +165,16 @@ export function RecommendedShelf({
     }
   }, [igdbStatus?.igdbConfigured]);
 
+  useEffect(() => {
+    const handleBackendUrlChange = () => {
+      setResponse(null);
+    };
+    window.addEventListener(API_BASE_URL_CHANGED_EVENT, handleBackendUrlChange);
+    return () => {
+      window.removeEventListener(API_BASE_URL_CHANGED_EVENT, handleBackendUrlChange);
+    };
+  }, []);
+
   // Wait until library finishes loading so initial smart shuffle excludes board & dismissed IDs immediately
   useEffect(() => {
     if (!libraryReady) return;
@@ -197,13 +234,13 @@ export function RecommendedShelf({
     [deckLength]
   );
 
-  // Auto-advance every 8 seconds, pausing cleanly while hovered, scrolled out of view, or tab is hidden
+  // Auto-advance every 8 seconds, pausing cleanly while hovered, touched, scrolled out of view, or tab is hidden
   useEffect(() => {
     elapsedMsRef.current = 0;
     if (deckLength <= 1 || !activeGame) return;
 
     const timer = window.setInterval(() => {
-      if (isHoveredRef.current || !isInViewRef.current || document.hidden) {
+      if (isHoveredRef.current || isTouchingRef.current || !isInViewRef.current || document.hidden) {
         elapsedMsRef.current = Math.min(elapsedMsRef.current, HOVER_ELAPSED_CAP_MS);
         return;
       }
@@ -218,6 +255,123 @@ export function RecommendedShelf({
       window.clearInterval(timer);
     };
   }, [deckLength, activeGame?.igdbId, animNonce, advance]);
+
+  const resetTouchSession = useCallback(() => {
+    touchSessionRef.current = null;
+    isTouchingRef.current = false;
+    setIsTouching(false);
+    setDragOffsetX(0);
+  }, []);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    lastTouchTimeRef.current = Date.now();
+    // Clear any stale emulated hover state on touch devices
+    if (isHoveredRef.current) {
+      isHoveredRef.current = false;
+      setIsHovered(false);
+    }
+
+    if (!activeGame || deckLength <= 1 || e.touches.length !== 1) {
+      resetTouchSession();
+      return;
+    }
+
+    const touch = e.touches[0];
+    touchSessionRef.current = {
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastX: touch.clientX,
+      lastY: touch.clientY,
+      axis: 'undecided',
+    };
+    isTouchingRef.current = true;
+    setIsTouching(true);
+    setDragOffsetX(0);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLElement>) => {
+    lastTouchTimeRef.current = Date.now();
+    const session = touchSessionRef.current;
+    if (!session) return;
+
+    if (e.touches.length !== 1) {
+      resetTouchSession();
+      return;
+    }
+
+    const touch = e.touches[0];
+    const dx = touch.clientX - session.startX;
+    const dy = touch.clientY - session.startY;
+    session.lastX = touch.clientX;
+    session.lastY = touch.clientY;
+
+    if (session.axis === 'undecided') {
+      session.axis = detectSwipeAxis(dx, dy);
+    }
+
+    if (session.axis === 'vertical') {
+      setDragOffsetX(0);
+      return;
+    }
+
+    if (session.axis === 'horizontal') {
+      setDragOffsetX(computeSpotlightDragOffset(dx));
+    }
+  };
+
+  const handleTouchEnd = () => {
+    lastTouchTimeRef.current = Date.now();
+    const session = touchSessionRef.current;
+    resetTouchSession();
+    if (!session) return;
+
+    const dx = session.lastX - session.startX;
+    const dy = session.lastY - session.startY;
+
+    if (session.axis === 'horizontal' && Math.abs(dx) >= 12) {
+      suppressNextClickRef.current = true;
+      if (suppressClickTimerRef.current !== null) {
+        clearTimeout(suppressClickTimerRef.current);
+      }
+      suppressClickTimerRef.current = setTimeout(() => {
+        suppressNextClickRef.current = false;
+        suppressClickTimerRef.current = null;
+      }, 120);
+    }
+
+    if (session.axis === 'horizontal') {
+      const action = resolveSpotlightSwipeAction(
+        dx,
+        dy,
+        deckLength,
+        SPOTLIGHT_SWIPE_THRESHOLD_PX
+      );
+      if (action === 'next') {
+        elapsedMsRef.current = 0;
+        advance(1);
+      } else if (action === 'prev') {
+        elapsedMsRef.current = 0;
+        advance(-1);
+      }
+    }
+  };
+
+  const handleTouchCancel = () => {
+    lastTouchTimeRef.current = Date.now();
+    resetTouchSession();
+  };
+
+  const handleClickCapture = (e: React.MouseEvent<HTMLElement>) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      if (suppressClickTimerRef.current !== null) {
+        clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
 
   const handleQuickAdd = (game: RecommendedGame, status: 'in_queue' | 'upcoming') => {
     setTransitionDir('next');
@@ -266,6 +420,7 @@ export function RecommendedShelf({
       ref={sectionRef}
       aria-label="Recommended games spotlight"
       onMouseEnter={() => {
+        if (Date.now() - lastTouchTimeRef.current < 500) return;
         isHoveredRef.current = true;
         setIsHovered(true);
       }}
@@ -273,27 +428,33 @@ export function RecommendedShelf({
         isHoveredRef.current = false;
         setIsHovered(false);
       }}
-      className="relative shrink-0 rounded-xl border border-[#FF2E97]/25 bg-[#120C21]/90 p-2 sm:p-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.35)] overflow-hidden"
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchCancel}
+      onClickCapture={handleClickCapture}
+      style={{ touchAction: 'pan-y' }}
+      className="relative shrink-0 touch-pan-y rounded-xl border border-[#FF2E97]/25 bg-[#120C21]/90 px-2 py-1.5 sm:p-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.35)] overflow-hidden"
     >
       {isLoading || !libraryReady ? (
-        <div className="flex gap-3 items-stretch animate-pulse">
-          <div className="w-[88px] sm:w-[100px] aspect-[3/4] shrink-0 rounded-lg bg-white/[0.06]" />
-          <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5 gap-1.5">
-            <div className="space-y-1.5">
-              <div className="h-4 w-2/5 rounded bg-white/[0.08]" />
-              <div className="flex gap-1.5">
-                <div className="h-4 w-16 rounded bg-white/[0.06]" />
-                <div className="h-4 w-14 rounded bg-white/[0.06]" />
-                <div className="h-4 w-20 rounded bg-white/[0.06]" />
+        <div className="flex gap-2 sm:gap-3 items-stretch animate-pulse">
+          <div className="w-[68px] sm:w-[100px] aspect-[3/4] shrink-0 rounded-lg bg-white/[0.06]" />
+          <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5 gap-1 sm:gap-1.5">
+            <div className="space-y-1 sm:space-y-1.5">
+              <div className="h-3.5 sm:h-4 w-2/5 rounded bg-white/[0.08]" />
+              <div className="flex gap-1 sm:gap-1.5">
+                <div className="h-3.5 sm:h-4 w-14 sm:w-16 rounded bg-white/[0.06]" />
+                <div className="h-3.5 sm:h-4 w-12 sm:w-14 rounded bg-white/[0.06]" />
+                <div className="hidden sm:block h-4 w-20 rounded bg-white/[0.06]" />
               </div>
             </div>
             <div className="space-y-1">
-              <div className="h-3 w-full rounded bg-white/[0.05]" />
-              <div className="h-3 w-4/5 rounded bg-white/[0.05]" />
+              <div className="h-2.5 sm:h-3 w-full rounded bg-white/[0.05]" />
+              <div className="h-2.5 sm:h-3 w-4/5 rounded bg-white/[0.05]" />
             </div>
-            <div className="flex gap-1.5">
-              <div className="h-6 w-32 rounded-lg bg-white/[0.08]" />
-              <div className="h-6 w-24 rounded-lg bg-white/[0.08]" />
+            <div className="flex gap-1 sm:gap-1.5">
+              <div className="h-5 sm:h-6 w-28 sm:w-32 rounded-lg bg-white/[0.08]" />
+              <div className="h-5 sm:h-6 w-20 sm:w-24 rounded-lg bg-white/[0.08]" />
             </div>
           </div>
         </div>
@@ -343,8 +504,18 @@ export function RecommendedShelf({
         </div>
       ) : (
         <div
+          style={
+            dragOffsetX !== 0
+              ? { transform: `translate3d(${dragOffsetX}px, 0, 0)`, transition: 'none' }
+              : {
+                  transform: 'translate3d(0, 0, 0)',
+                  transition: 'transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)',
+                }
+          }
+        >
+        <div
           key={`${activeGame.igdbId}-${animNonce}`}
-          className={`relative flex gap-3 items-stretch ${animClass}`}
+          className={`relative flex gap-2 sm:gap-3 items-stretch ${animClass}`}
         >
           {/* Soft ambient artwork glow behind the spotlight */}
           <div
@@ -363,7 +534,7 @@ export function RecommendedShelf({
             onClick={() => onSelectRecommended?.(activeGame)}
             title="Preview on right panel"
             aria-label={`Preview ${activeGame.title} in detail panel`}
-            className={`relative z-10 w-[88px] sm:w-[100px] shrink-0 self-center rounded-lg overflow-hidden border transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF] ${
+            className={`relative z-10 w-[68px] sm:w-[100px] shrink-0 self-center rounded-lg overflow-hidden border transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF] ${
               selectedRecommendedIgdbId === activeGame.igdbId
                 ? 'border-[#00F0FF] ring-2 ring-[#00F0FF]/45 shadow-[0_0_20px_rgba(0,240,255,0.3)]'
                 : 'border-white/20 shadow-[0_10px_24px_rgba(0,0,0,0.65)] hover:border-[#00F0FF]/70 hover:shadow-[0_0_18px_rgba(0,240,255,0.25)]'
@@ -377,19 +548,19 @@ export function RecommendedShelf({
           </button>
 
           {/* Right: Game About Information + Actions + Navigation */}
-          <div className="relative z-10 flex-1 min-w-0 flex flex-col justify-between gap-1.5">
+          <div className="relative z-10 flex-1 min-w-0 flex flex-col justify-between gap-1 sm:gap-1.5">
             {/* Top: Title & Metadata Badges */}
-            <div className="space-y-1 min-w-0">
-              <div className="flex items-start justify-between gap-2">
+            <div className="space-y-0.5 sm:space-y-1 min-w-0">
+              <div className="flex items-start justify-between gap-1.5 sm:gap-2">
                 <h3
                   title={activeGame.title}
-                  className="text-sm sm:text-[15px] font-bold leading-snug text-white line-clamp-1"
+                  className="text-[13px] sm:text-[15px] font-bold leading-tight sm:leading-snug text-white line-clamp-1"
                 >
                   {activeGame.title}
                 </h3>
 
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {(isHovered || !isInView) && deckLength > 1 && (
+                <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+                  {(isHovered || isTouching || !isInView) && deckLength > 1 && (
                     <span className="text-[10px] font-medium text-[#00F0FF]/80">Paused</span>
                   )}
                   <button
@@ -397,46 +568,52 @@ export function RecommendedShelf({
                     onClick={() => handleDismiss(activeGame.igdbId)}
                     title="Hide recommendation"
                     aria-label={`Hide ${activeGame.title}`}
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/[0.1] bg-[#090612]/70 text-slate-400 hover:border-[#FF2E97]/60 hover:bg-[#FF2E97]/15 hover:text-[#FF4DA6] transition-colors"
+                    className="inline-flex h-5 w-5 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded-md sm:rounded-lg border border-white/[0.1] bg-[#090612]/70 text-slate-400 hover:border-[#FF2E97]/60 hover:bg-[#FF2E97]/15 hover:text-[#FF4DA6] transition-colors"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   </button>
                 </div>
               </div>
 
               {/* Badges Row: Release Date, Platforms, Rating / Hype, Genres */}
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
                 {releaseLabel && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/35 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#FFD8A8]">
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/35 bg-[#FF9F43]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-[#FFD8A8]">
                     <Calendar className="w-2.5 h-2.5" />
                     <span>{releaseLabel}</span>
                   </span>
                 )}
 
-                <span className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.1] bg-[#090612]/70 px-1.5 py-0.5">
+                <span className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.1] bg-[#090612]/70 px-1 sm:px-1.5 py-0 sm:py-0.5">
                   {activeGame.platforms.map((platform) => (
                     <PlatformIcon key={platform} platform={platform} size="sm" />
                   ))}
                 </span>
 
                 {activeGame.totalRating !== null && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0.5 text-[10.5px] font-bold text-[#9CF7FF] tabular-nums">
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-bold text-[#9CF7FF] tabular-nums">
                     <Star className="w-2.5 h-2.5 fill-[#00F0FF] text-[#00F0FF]" />
                     <span>{activeGame.totalRating}</span>
                   </span>
                 )}
 
                 {activeGame.hypes !== null && activeGame.hypes > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-pink-100 tabular-nums">
+                  <span
+                    className={`${
+                      activeGame.totalRating !== null ? 'hidden sm:inline-flex' : 'inline-flex'
+                    } items-center gap-1 rounded-md border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-pink-100 tabular-nums`}
+                  >
                     <Flame className="w-2.5 h-2.5 text-[#FF4DA6]" />
                     <span>{activeGame.hypes} Hype</span>
                   </span>
                 )}
 
-                {(activeGame.genres ?? []).slice(0, 3).map((genre) => (
+                {(activeGame.genres ?? []).slice(0, 3).map((genre, idx) => (
                   <span
                     key={genre}
-                    className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-slate-300"
+                    className={`${
+                      idx > 0 ? 'hidden sm:inline-flex' : 'inline-flex'
+                    } rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0 sm:py-0.5 text-[10px] font-medium text-slate-300`}
                   >
                     {formatGenreLabel(genre)}
                   </span>
@@ -445,30 +622,30 @@ export function RecommendedShelf({
             </div>
 
             {/* Middle: Clamped About Summary */}
-            <p className="line-clamp-2 text-xs leading-relaxed text-slate-300">
+            <p className="line-clamp-2 text-[11px] sm:text-xs leading-snug sm:leading-relaxed text-slate-300">
               {activeGame.summary?.trim() ||
                 'No synopsis available from IGDB yet — add it to your library to view trailers and custom notes.'}
             </p>
 
-            {/* Bottom: Action Button + Reset Hidden + Subtle Prev / Next Navigation */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
+            {/* Bottom: Side-by-Side Action Buttons + Neat Pager */}
+            <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-1">
+              <div className="flex flex-nowrap items-center gap-1 sm:gap-1.5">
                 {isUpcomingGame ? (
                   <button
                     type="button"
                     onClick={() => handleQuickAdd(activeGame, 'upcoming')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF9F43]/45 bg-[#FF9F43]/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-[#FF9F43]/35 transition-colors"
+                    className="inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-lg border border-[#FF9F43]/45 bg-[#FF9F43]/20 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10.5px] sm:text-[11px] font-semibold text-amber-100 hover:bg-[#FF9F43]/35 transition-colors"
                   >
-                    <Clock className="w-3.5 h-3.5" />
+                    <Clock className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
                     <span>Add to Upcoming</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => handleQuickAdd(activeGame, 'in_queue')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#FF2E97]/45 bg-[#FF2E97]/20 px-2.5 py-1 text-[11px] font-semibold text-pink-100 hover:bg-[#FF2E97]/35 transition-colors"
+                    className="inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-lg border border-[#FF2E97]/45 bg-[#FF2E97]/20 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10.5px] sm:text-[11px] font-semibold text-pink-100 hover:bg-[#FF2E97]/35 transition-colors"
                   >
-                    <ListPlus className="w-3.5 h-3.5" />
+                    <ListPlus className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
                     <span>Add to Queue</span>
                   </button>
                 )}
@@ -478,24 +655,24 @@ export function RecommendedShelf({
                   onClick={() => onSelectRecommended?.(activeGame)}
                   aria-pressed={selectedRecommendedIgdbId === activeGame.igdbId}
                   title="Preview on right panel"
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                  className={`inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap rounded-lg border px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10.5px] sm:text-[11px] font-semibold transition-all ${
                     selectedRecommendedIgdbId === activeGame.igdbId
                       ? 'border-[#00F0FF]/80 bg-[#00F0FF]/25 text-white shadow-[0_0_12px_rgba(0,240,255,0.25)]'
                       : 'border-[#00F0FF]/40 bg-[#00F0FF]/15 text-[#9CF7FF] hover:bg-[#00F0FF]/30'
                   }`}
                 >
-                  <Eye className="w-3.5 h-3.5" />
+                  <Eye className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
                   <span>Preview</span>
                 </button>
               </div>
 
-              <div className="inline-flex items-center gap-1.5">
+              <div className="ml-auto inline-flex shrink-0 items-center gap-1 sm:gap-1.5">
                 {dismissedIds.length > 0 && (
                   <button
                     type="button"
                     onClick={onResetDismissed}
                     title="Restore all dismissed recommended games"
-                    className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/35 bg-[#FF2E97]/15 px-2 py-0.5 text-[10px] font-medium text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/35 bg-[#FF2E97]/15 px-1.5 sm:px-2 py-0.5 text-[10px] font-medium text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
                   >
                     <RotateCcw className="w-2.5 h-2.5" />
                     <span>Reset hidden ({dismissedIds.length})</span>
@@ -503,17 +680,17 @@ export function RecommendedShelf({
                 )}
 
                 {deckLength > 1 && (
-                  <div className="inline-flex items-center gap-1">
+                  <div className="inline-flex items-center gap-0.5 sm:gap-1">
                     <button
                       type="button"
                       onClick={() => advance(-1)}
                       title="Previous recommendation"
                       aria-label="Previous recommendation"
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
+                      className="inline-flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
                     >
-                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                     </button>
-                    <span className="min-w-[38px] text-center text-[10.5px] font-medium text-slate-400 tabular-nums">
+                    <span className="min-w-[32px] sm:min-w-[38px] text-center text-[10px] sm:text-[10.5px] font-medium text-slate-400 tabular-nums">
                       {safeIndex + 1} / {deckLength}
                     </span>
                     <button
@@ -521,15 +698,16 @@ export function RecommendedShelf({
                       onClick={() => advance(1)}
                       title="Next recommendation"
                       aria-label="Next recommendation"
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
+                      className="inline-flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
                     >
-                      <ChevronRight className="w-3.5 h-3.5" />
+                      <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                     </button>
                   </div>
                 )}
               </div>
             </div>
           </div>
+        </div>
         </div>
       )}
     </section>

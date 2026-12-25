@@ -8,3 +8,4 @@ release
 data/
 data/vaultplay-library.json
 VaultPlay-data/
+android/app/google-services.json

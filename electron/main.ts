@@ -62,6 +62,22 @@ async function startEmbeddedServer(
   return addr.port;
 }
 
+function isAllowedOAuthPopupUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'accounts.google.com' ||
+      host.endsWith('.google.com') ||
+      host.endsWith('.firebaseapp.com') ||
+      host.endsWith('.web.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function createMainWindow(port: number): void {
   const iconPath = path.join(app.getAppPath(), 'build', 'icon.ico');
   const localOrigin = `http://127.0.0.1:${port}`;
@@ -94,6 +110,7 @@ function createMainWindow(port: number): void {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -102,11 +119,11 @@ function createMainWindow(port: number): void {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.startsWith(localOrigin)) {
-      void shell.openExternal(url);
-      return { action: 'deny' };
+    if (url.startsWith(localOrigin) || isAllowedOAuthPopupUrl(url)) {
+      return { action: 'allow' };
     }
-    return { action: 'allow' };
+    void shell.openExternal(url);
+    return { action: 'deny' };
   });
 
   win.on('closed', () => {

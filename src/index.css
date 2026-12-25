@@ -3,12 +3,32 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --vp-safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+    --vp-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+    --vp-safe-left: max(env(safe-area-inset-left, 0px), var(--safe-area-inset-left, 0px));
+    --vp-safe-right: max(env(safe-area-inset-right, 0px), var(--safe-area-inset-right, 0px));
+  }
+
   html,
   body {
     background-color: #090612;
     color: #F1F5F9;
     font-family: 'Inter', system-ui, -apple-system, sans-serif;
   }
+}
+
+.vp-safe-top {
+  padding-top: var(--vp-safe-top);
+}
+
+.vp-safe-bottom {
+  padding-bottom: max(0.5rem, var(--vp-safe-bottom));
+}
+
+.vp-drawer-safe {
+  padding-top: var(--vp-safe-top);
+  padding-bottom: var(--vp-safe-bottom);
 }
 
 .vice-backdrop {

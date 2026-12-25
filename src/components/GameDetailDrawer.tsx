@@ -25,6 +25,7 @@ import {
   type GameStatus,
   type PlatformKey,
   type PreviewMediaResponse,
+  type RatingSystem,
   type RecommendedGame,
   type Sentiment,
 } from '../../shared/types';
@@ -34,19 +35,25 @@ import { formatReleaseDatePill, isFutureRelease } from '../utils/releaseDate';
 import { parseVideoSource } from '../utils/video';
 import { GameCoverArt } from './GameCoverArt';
 import { PlatformIcon } from './PlatformIcon';
-import { SentimentToggle } from './SentimentToggle';
+import { RatingSelector } from './RatingControl';
 
 interface GameDetailDrawerProps {
   game: GameItem | null;
   recommendedGame?: RecommendedGame | null;
   forceShowcaseNonce?: number;
   variant?: 'drawer' | 'inline';
+  drawerMode?: 'preview' | 'edit';
+  canReturnToEdit?: boolean;
+  onSwitchDrawerMode?: (mode: 'preview' | 'edit', fromEdit?: boolean) => void;
   inlineExpanded?: boolean;
   onExpandDetails?: () => void;
   onCollapseDetails?: () => void;
   onClose: () => void;
+  ratingSystem?: RatingSystem;
   onUpdate: (gameId: string, patch: Partial<Omit<GameItem, 'id' | 'createdAt'>>) => void;
   onToggleSentiment: (gameId: string, sentiment: Exclude<Sentiment, null>) => void;
+  onSetStarRating?: (gameId: string, stars: number | null) => void;
+  onSetScoreRating?: (gameId: string, score: number | null) => void;
   onTogglePlatinum: (gameId: string) => void;
   onDelete: (gameId: string) => void;
   onAddRecommended?: (game: RecommendedGame, status: 'in_queue' | 'upcoming') => void;
@@ -150,18 +157,26 @@ export function GameDetailDrawer({
   recommendedGame = null,
   forceShowcaseNonce = 0,
   variant = 'drawer',
+  drawerMode,
+  canReturnToEdit = false,
+  onSwitchDrawerMode,
   inlineExpanded = false,
   onExpandDetails,
   onCollapseDetails,
   onClose,
+  ratingSystem = 'reactions',
   onUpdate,
   onToggleSentiment,
+  onSetStarRating,
+  onSetScoreRating,
   onTogglePlatinum,
   onDelete,
   onAddRecommended,
   onOpenAddModal,
 }: GameDetailDrawerProps) {
   const isRecommendedPreview = Boolean(recommendedGame);
+  const resolvedDrawerMode = drawerMode ?? (isRecommendedPreview ? 'preview' : 'edit');
+  const isMobilePreview = variant === 'drawer' && (isRecommendedPreview || resolvedDrawerMode === 'preview');
   const isRecommendedUpcoming = useMemo(() => {
     if (!recommendedGame) return false;
     return isFutureRelease(
@@ -210,7 +225,10 @@ export function GameDetailDrawer({
   const [fetchedMedia, setFetchedMedia] = useState<Record<string, PreviewMediaResponse>>({});
   const [videoRevealed, setVideoRevealed] = useState(false);
   const [isVideoMuted, setIsVideoMuted] = useState(true);
+  const [mobileVideoEnded, setMobileVideoEnded] = useState(false);
   const descScrollRef = useRef<HTMLDivElement>(null);
+  const mobileDescScrollRef = useRef<HTMLDivElement>(null);
+  const mobileDescPausedRef = useRef(false);
   const showcaseTimerRef = useRef<number | null>(null);
   const preloadTimerRef = useRef<number | null>(null);
   const descHoveredRef = useRef(false);
@@ -279,7 +297,43 @@ export function GameDetailDrawer({
     setConfirmDelete(false);
   }, [game?.id]);
 
-  // 12-second showcase timer (preloading muted video at 8.5s so it plays before fade-in) + lazy preview-media lookup
+  // Lazy preview-media lookup for both desktop showcase and mobile Game Preview modal
+  useEffect(() => {
+    const needsLookup = (variant === 'inline' && !inlineExpanded) || isMobilePreview;
+    if (!needsLookup || !game) return;
+
+    const gameId = game.id;
+    const needsSummary = !game.summary?.trim();
+    const needsVideo = !game.videoUrl?.trim();
+    const alreadyFetched = Object.prototype.hasOwnProperty.call(fetchedMedia, gameId);
+    if ((!needsSummary && !needsVideo) || alreadyFetched) return;
+
+    const controller = new AbortController();
+    apiClient
+      .getPreviewMedia(
+        {
+          title: game.title,
+          igdbId: game.igdbId,
+          externalId: game.externalId,
+        },
+        controller.signal
+      )
+      .then((res) => {
+        setFetchedMedia((prev) => ({
+          ...prev,
+          [gameId]: res,
+        }));
+      })
+      .catch(() => {
+        // Graceful no-op when offline or aborted
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [game?.id, variant, inlineExpanded, isMobilePreview, fetchedMedia]);
+
+  // 12-second showcase timer (preloading muted video at 8.5s so it plays before fade-in)
   useEffect(() => {
     clearShowcaseTimer();
     setShowShowcase(false);
@@ -291,7 +345,6 @@ export function GameDetailDrawer({
       return;
     }
 
-    const gameId = game.id;
     preloadTimerRef.current = window.setTimeout(() => {
       preloadTimerRef.current = null;
       setPreloadVideo(true);
@@ -301,36 +354,8 @@ export function GameDetailDrawer({
       setShowShowcase(true);
     }, 12000);
 
-    let controller: AbortController | null = null;
-    const needsSummary = !game.summary?.trim();
-    const needsVideo = !game.videoUrl?.trim();
-    const alreadyFetched = Object.prototype.hasOwnProperty.call(fetchedMedia, gameId);
-
-    if ((needsSummary || needsVideo) && !alreadyFetched) {
-      controller = new AbortController();
-      apiClient
-        .getPreviewMedia(
-          {
-            title: game.title,
-            igdbId: game.igdbId,
-            externalId: game.externalId,
-          },
-          controller.signal
-        )
-        .then((res) => {
-          setFetchedMedia((prev) => ({
-            ...prev,
-            [gameId]: res,
-          }));
-        })
-        .catch(() => {
-          // Graceful no-op when offline or aborted
-        });
-    }
-
     return () => {
       clearShowcaseTimer();
-      controller?.abort();
     };
   }, [game?.id, variant, inlineExpanded]);
 
@@ -352,21 +377,34 @@ export function GameDetailDrawer({
         : parsedVideo.embedUrl
       : '';
 
-  // Fade out poster overlay ~1.5s after YouTube reports PLAYING state (preloaded behind cover art)
+  // Reset mobile preview playback state whenever opening a different game or toggling preview mode
+  useEffect(() => {
+    if (isMobilePreview && game) {
+      setMobileVideoEnded(false);
+      setVideoRevealed(false);
+      setIsVideoMuted(true);
+      playingDetectedRef.current = false;
+      mobileDescPausedRef.current = false;
+    }
+  }, [game?.id, effectiveVideoUrl, isMobilePreview]);
+
+  const isInlineYouTubeActive =
+    variant === 'inline' && !inlineExpanded && preloadVideo && parsedVideo?.type === 'youtube';
+  const isMobileYouTubeActive =
+    isMobilePreview && !mobileVideoEnded && parsedVideo?.type === 'youtube';
+
+  // Fade out poster overlay after YouTube reports PLAYING state and revert when ENDED
   useEffect(() => {
     clearVideoTimers();
     playingDetectedRef.current = false;
     setVideoRevealed(false);
     setIsVideoMuted(true);
 
-    if (
-      variant !== 'inline' ||
-      inlineExpanded ||
-      !preloadVideo ||
-      parsedVideo?.type !== 'youtube'
-    ) {
+    if (!isInlineYouTubeActive && !isMobileYouTubeActive) {
       return;
     }
+
+    const revealDelayMs = isMobileYouTubeActive ? 1200 : 1500;
 
     const handleMessage = (event: MessageEvent) => {
       if (
@@ -414,9 +452,16 @@ export function GameDetailDrawer({
         revealTimerRef.current = window.setTimeout(() => {
           revealTimerRef.current = null;
           setVideoRevealed(true);
-        }, 1500);
+        }, revealDelayMs);
       } else if (playerState === 0 && playingDetectedRef.current) {
-        returnToCover();
+        if (isMobileYouTubeActive) {
+          clearVideoTimers();
+          playingDetectedRef.current = false;
+          setVideoRevealed(false);
+          setMobileVideoEnded(true);
+        } else {
+          returnToCover();
+        }
       }
     };
 
@@ -425,7 +470,23 @@ export function GameDetailDrawer({
       window.removeEventListener('message', handleMessage);
       clearVideoTimers();
     };
-  }, [game?.id, variant, inlineExpanded, preloadVideo, effectiveVideoUrl]);
+  }, [game?.id, effectiveVideoUrl, isInlineYouTubeActive, isMobileYouTubeActive]);
+
+  // Programmatic autoplay fallback for direct MP4/WebM videos inside Android WebView
+  useEffect(() => {
+    if (!isMobilePreview || mobileVideoEnded || parsedVideo?.type !== 'direct') return;
+    const videoEl = directVideoRef.current;
+    if (!videoEl) return;
+    videoEl.muted = true;
+    const playPromise = videoEl.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        videoEl.muted = true;
+        setIsVideoMuted(true);
+        videoEl.play().catch(() => {});
+      });
+    }
+  }, [game?.id, effectiveVideoUrl, isMobilePreview, mobileVideoEnded, parsedVideo?.type]);
 
   const handleYouTubeIframeLoad = () => {
     const win = ytIframeRef.current?.contentWindow;
@@ -445,6 +506,16 @@ export function GameDetailDrawer({
           }),
           '*'
         );
+        if (isMobileYouTubeActive) {
+          win.postMessage(
+            JSON.stringify({ event: 'command', func: 'mute', args: [] }),
+            '*'
+          );
+          win.postMessage(
+            JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+            '*'
+          );
+        }
       } catch {
         // ignore cross-origin postMessage errors during iframe teardown
       }
@@ -577,6 +648,51 @@ export function GameDetailDrawer({
     };
   }, [game?.id, variant, inlineExpanded, showShowcase, effectiveSummary, hasVideo]);
 
+  // Smooth autoscroll for the About section in mobile Game Preview while trailer plays
+  useEffect(() => {
+    const el = mobileDescScrollRef.current;
+    if (!isMobilePreview || !hasVideo || mobileVideoEnded) {
+      if (el) el.scrollTop = 0;
+      return;
+    }
+    if (!el) return;
+
+    el.scrollTop = 0;
+    let rafId = 0;
+    let lastTime = 0;
+    let virtualTop = 0;
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const maxScroll = el.scrollHeight - el.clientHeight;
+      if (maxScroll > 2 && !mobileDescPausedRef.current) {
+        virtualTop += 14 * dt;
+        if (virtualTop >= maxScroll) {
+          el.scrollTop = maxScroll;
+          return;
+        }
+        el.scrollTop = virtualTop;
+      } else {
+        virtualTop = el.scrollTop;
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const startTimer = window.setTimeout(() => {
+      lastTime = performance.now();
+      virtualTop = el.scrollTop;
+      rafId = window.requestAnimationFrame(tick);
+    }, 2500);
+
+    return () => {
+      window.clearTimeout(startTimer);
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [game?.id, isMobilePreview, hasVideo, mobileVideoEnded, effectiveSummary]);
+
   if (!game) {
     if (variant === 'inline') {
       return (
@@ -671,7 +787,8 @@ export function GameDetailDrawer({
                       src={youtubeIframeSrc}
                       onLoad={handleYouTubeIframeLoad}
                       title={`${game.title} trailer`}
-                      allow="autoplay; encrypted-media; picture-in-picture"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                      referrerPolicy="strict-origin-when-cross-origin"
                       allowFullScreen
                       className="h-full w-full border-0 pointer-events-none group-hover/video:pointer-events-auto"
                     />
@@ -943,10 +1060,15 @@ export function GameDetailDrawer({
                 )}
 
                 <div className="flex shrink-0 h-7 items-center rounded-lg border border-white/10 bg-[#090612]/80 px-1">
-                  <SentimentToggle
+                  <RatingSelector
+                    ratingSystem={ratingSystem}
                     sentiment={game.sentiment}
-                    onToggle={(val) => onToggleSentiment(game.id, val)}
-                    compact
+                    starRating={game.starRating}
+                    scoreRating={game.scoreRating}
+                    variant="inline-bar"
+                    onToggleSentiment={(val) => onToggleSentiment(game.id, val)}
+                    onSetStarRating={(stars) => onSetStarRating?.(game.id, stars)}
+                    onSetScoreRating={(score) => onSetScoreRating?.(game.id, score)}
                   />
                 </div>
 
@@ -982,110 +1104,390 @@ export function GameDetailDrawer({
     );
   }
 
-  // Mobile read-only preview drawer for Recommended games
-  if (variant === 'drawer' && isRecommendedPreview && recommendedGame) {
+  // Unified mobile Game Preview modal (for both Recommended games and saved library games)
+  if (isMobilePreview && game) {
+    const showMobileVideoTop = Boolean(parsedVideo && !mobileVideoEnded);
+    const mobileReleasePill = formatReleaseDatePill(
+      game.firstReleaseTimestamp,
+      game.releaseDateHuman
+    );
+
     return (
       <div
-        className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm"
+        className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm"
         onClick={onClose}
         role="dialog"
         aria-modal="true"
-        aria-label={`Preview for ${recommendedGame.title}`}
+        aria-label={`Preview for ${game.title}`}
       >
         <aside
           onClick={(e) => e.stopPropagation()}
-          className="flex h-full w-full max-w-md flex-col border-l border-[#FF2E97]/25 bg-[#120C21] shadow-2xl"
+          className="flex h-full w-full max-w-md flex-col border-l border-[#FF2E97]/25 bg-[#120C21] shadow-2xl vp-drawer-safe overflow-hidden"
         >
-          <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3 bg-[#0B0716]/90 shrink-0">
-            <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#9CF7FF]">
-              <Sparkles className="w-3.5 h-3.5 text-[#00F0FF]" />
-              Recommended Preview
-            </span>
+          {/* Preview Header */}
+          <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-2.5 bg-[#0B0716]/90 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              {canReturnToEdit && !isRecommendedPreview && (
+                <button
+                  type="button"
+                  onClick={() => onSwitchDrawerMode?.('edit', false)}
+                  aria-label="Back to Edit Game"
+                  className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-[#00F0FF] hover:border-[#00F0FF]/45 hover:bg-[#00F0FF]/10 transition-colors"
+                >
+                  <ArrowLeft className="w-3 h-3" />
+                  <span>Edit</span>
+                </button>
+              )}
+              {isRecommendedPreview ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#9CF7FF]">
+                  <Sparkles className="w-3.5 h-3.5 text-[#00F0FF]" />
+                  Recommended Preview
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-200 truncate">
+                  {statusMeta && (
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{
+                        backgroundColor: statusMeta.accent,
+                        boxShadow: `0 0 8px ${statusMeta.accent}`,
+                      }}
+                    />
+                  )}
+                  <span className="truncate">Game Preview</span>
+                </span>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={onClose}
               aria-label="Close preview"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-white/[0.08] hover:text-white transition-colors"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/[0.08] hover:text-white transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            <div className="flex gap-3.5">
-              <div className="w-28 shrink-0">
-                <GameCoverArt
-                  title={recommendedGame.title}
-                  coverUrl={recommendedGame.coverUrl}
-                  className="rounded-xl border border-white/[0.1] shadow-xl"
-                />
+          {showMobileVideoTop && parsedVideo ? (
+            <>
+              {/* Autoplaying Video Player at Top */}
+              <div className="relative aspect-video w-full shrink-0 border-b border-white/[0.1] bg-black overflow-hidden">
+                {parsedVideo.type === 'youtube' ? (
+                  <iframe
+                    ref={ytIframeRef}
+                    src={youtubeIframeSrc}
+                    onLoad={handleYouTubeIframeLoad}
+                    title={`${game.title} trailer`}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allowFullScreen
+                    className="h-full w-full border-0"
+                  />
+                ) : (
+                  <video
+                    ref={directVideoRef}
+                    src={parsedVideo.url}
+                    autoPlay
+                    muted={isVideoMuted}
+                    playsInline
+                    controls
+                    onPlaying={() => {
+                      if (!playingDetectedRef.current) {
+                        playingDetectedRef.current = true;
+                        setVideoRevealed(true);
+                      }
+                    }}
+                    onEnded={() => setMobileVideoEnded(true)}
+                    onError={() => setMobileVideoEnded(true)}
+                    className="h-full w-full object-cover"
+                  />
+                )}
+
+                {/* Poster overlay fades smoothly after PLAYING starts */}
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-0 z-10 overflow-hidden bg-[#090612] transition-opacity duration-500 ease-out ${
+                    videoRevealed ? 'opacity-0' : 'opacity-100'
+                  }`}
+                >
+                  <GameCoverArt
+                    title={game.title}
+                    coverUrl={game.coverUrl}
+                    customCoverUrl={game.customCoverUrl}
+                    className="h-full w-full"
+                  />
+                  <div className="absolute inset-0 bg-[#090612]/25" />
+                </div>
+
+                {/* Touch-accessible Mute / Unmute button */}
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  title={isVideoMuted ? 'Unmute trailer' : 'Mute trailer'}
+                  aria-label={isVideoMuted ? 'Unmute trailer' : 'Mute trailer'}
+                  className="absolute left-2.5 top-2.5 z-20 inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-slate-100 backdrop-blur-sm"
+                >
+                  {isVideoMuted ? (
+                    <>
+                      <VolumeX className="w-3 h-3 text-[#00F0FF]" />
+                      <span>Muted</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3 h-3 text-[#00F0FF]" />
+                      <span>Sound</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Touch-accessible skip to static Cover Art */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearVideoTimers();
+                    playingDetectedRef.current = false;
+                    setVideoRevealed(false);
+                    setMobileVideoEnded(true);
+                  }}
+                  title="Show cover art"
+                  aria-label="Show cover art"
+                  className="absolute right-2.5 top-2.5 z-20 inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/75 px-2.5 py-1 text-[11px] font-medium text-slate-100 backdrop-blur-sm"
+                >
+                  <ImageIcon className="w-3 h-3 text-[#00F0FF]" />
+                  <span>Cover</span>
+                </button>
               </div>
-              <div className="flex-1 min-w-0 space-y-2">
-                <h3 className="text-base font-bold text-white leading-snug">
-                  {recommendedGame.title}
+
+              {/* Compact Metadata Strip */}
+              <div className="shrink-0 border-b border-white/[0.08] bg-[#150E26]/95 px-4 py-2.5 space-y-1.5">
+                <h3 className="text-base font-bold text-white leading-snug line-clamp-2">
+                  {game.title}
                 </h3>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <div className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#090612]/80 px-1.5 py-0.5">
-                    {recommendedGame.platforms.map((platform) => (
+                    {game.platforms.map((platform) => (
                       <PlatformIcon key={platform} platform={platform} size="sm" />
                     ))}
                   </div>
-                  {releasePill && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[11px] font-semibold text-[#FFC078]">
-                      <Calendar className="w-3 h-3" />
-                      <span>{releasePill}</span>
+                  {!isRecommendedPreview && statusMeta && (
+                    <span
+                      className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-semibold"
+                      style={{ color: statusMeta.accent }}
+                    >
+                      {statusMeta.label}
                     </span>
                   )}
-                  {recommendedGame.totalRating !== null && (
-                    <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0.5 text-[11px] font-bold text-[#9CF7FF]">
+                  {mobileReleasePill && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#FFC078]">
+                      <Calendar className="w-3 h-3" />
+                      <span>{mobileReleasePill}</span>
+                    </span>
+                  )}
+                  {recommendedGame?.totalRating !== null && recommendedGame?.totalRating !== undefined && (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0.5 text-[10.5px] font-bold text-[#9CF7FF]">
                       <Star className="w-3 h-3 fill-[#00F0FF] text-[#00F0FF]" />
                       <span>{recommendedGame.totalRating}</span>
                     </span>
                   )}
-                  {(recommendedGame.genres ?? []).slice(0, 3).map((genre) => (
+                  {(recommendedGame?.genres ?? []).slice(0, 3).map((genre) => (
                     <span
                       key={genre}
-                      className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-medium text-slate-300"
+                      className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-slate-300"
                     >
                       {formatGenreLabel(genre)}
                     </span>
                   ))}
                 </div>
               </div>
-            </div>
 
-            <div className="rounded-xl border border-white/[0.08] bg-[#171029] p-3">
-              <span
-                title={recommendedGame.title}
-                className="block truncate text-[10.5px] font-bold uppercase tracking-wider text-[#00F0FF] mb-1"
+              {/* Smoothly Autoscrolling About Description Underneath */}
+              <div
+                onTouchStart={() => {
+                  mobileDescPausedRef.current = true;
+                }}
+                onTouchEnd={() => {
+                  mobileDescPausedRef.current = false;
+                }}
+                onTouchCancel={() => {
+                  mobileDescPausedRef.current = false;
+                }}
+                onMouseEnter={() => {
+                  mobileDescPausedRef.current = true;
+                }}
+                onMouseLeave={() => {
+                  mobileDescPausedRef.current = false;
+                }}
+                className="relative flex-1 min-h-0 flex flex-col px-4 pt-3 pb-2 overflow-hidden"
               >
-                {recommendedGame.title}
-              </span>
-              <p className="text-xs leading-relaxed text-slate-200 whitespace-pre-line">
-                {effectiveSummary}
-              </p>
-            </div>
-          </div>
+                <span className="block shrink-0 text-[10.5px] font-bold uppercase tracking-wider bg-gradient-to-r from-[#FF4D9E] via-[#FF9F43] to-[#00F0FF] bg-clip-text text-transparent mb-1.5">
+                  About
+                </span>
+                <div className="relative flex-1 min-h-0">
+                  <div
+                    ref={mobileDescScrollRef}
+                    className="h-full overflow-y-auto pr-1 pb-6 text-xs leading-relaxed text-slate-200 whitespace-pre-line"
+                  >
+                    {effectiveSummary}
+                    {!isRecommendedPreview && game.notes.trim() && (
+                      <div className="mt-3 rounded-xl border border-white/[0.08] bg-[#090612]/70 p-2.5">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                          Personal Notes
+                        </span>
+                        <p className="text-xs text-slate-300 whitespace-pre-line">{game.notes}</p>
+                      </div>
+                    )}
+                  </div>
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-[#120C21] to-transparent"
+                  />
+                </div>
+              </div>
+            </>
+          ) : (
+            /* Standard Static Cover Art + Details Layout (no video OR after trailer ended) */
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              <div className="flex gap-3.5">
+                <div className="w-28 shrink-0">
+                  {parsedVideo ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoRevealed(false);
+                        setIsVideoMuted(true);
+                        playingDetectedRef.current = false;
+                        setMobileVideoEnded(false);
+                      }}
+                      title="Replay trailer"
+                      aria-label={`Replay trailer for ${game.title}`}
+                      className="group relative block w-full overflow-hidden rounded-xl border border-white/[0.12] shadow-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF]"
+                    >
+                      <GameCoverArt
+                        title={game.title}
+                        coverUrl={game.coverUrl}
+                        customCoverUrl={game.customCoverUrl}
+                        className="w-full"
+                      />
+                      <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/50 bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-[#9CF7FF] backdrop-blur-sm">
+                        <Film className="w-2.5 h-2.5" />
+                        <span>Trailer</span>
+                      </span>
+                    </button>
+                  ) : (
+                    <GameCoverArt
+                      title={game.title}
+                      coverUrl={game.coverUrl}
+                      customCoverUrl={game.customCoverUrl}
+                      className="rounded-xl border border-white/[0.1] shadow-xl"
+                    />
+                  )}
+                </div>
+                <div className="flex-1 min-w-0 space-y-2">
+                  <h3 className="text-base font-bold text-white leading-snug">{game.title}</h3>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#090612]/80 px-1.5 py-0.5">
+                      {game.platforms.map((platform) => (
+                        <PlatformIcon key={platform} platform={platform} size="sm" />
+                      ))}
+                    </div>
+                    {!isRecommendedPreview && statusMeta && (
+                      <span
+                        className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-semibold"
+                        style={{ color: statusMeta.accent }}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    )}
+                    {mobileReleasePill && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[11px] font-semibold text-[#FFC078]">
+                        <Calendar className="w-3 h-3" />
+                        <span>{mobileReleasePill}</span>
+                      </span>
+                    )}
+                    {recommendedGame?.totalRating !== null && recommendedGame?.totalRating !== undefined && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0.5 text-[11px] font-bold text-[#9CF7FF]">
+                        <Star className="w-3 h-3 fill-[#00F0FF] text-[#00F0FF]" />
+                        <span>{recommendedGame.totalRating}</span>
+                      </span>
+                    )}
+                    {(recommendedGame?.genres ?? []).slice(0, 3).map((genre) => (
+                      <span
+                        key={genre}
+                        className="rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-medium text-slate-300"
+                      >
+                        {formatGenreLabel(genre)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
 
+              <div className="rounded-xl border border-white/[0.08] bg-[#171029] p-3">
+                <span
+                  title={game.title}
+                  className="block truncate text-[10.5px] font-bold uppercase tracking-wider text-[#00F0FF] mb-1"
+                >
+                  {game.title}
+                </span>
+                <p className="text-xs leading-relaxed text-slate-200 whitespace-pre-line">
+                  {effectiveSummary}
+                </p>
+              </div>
+
+              {!isRecommendedPreview && game.notes.trim() && (
+                <div className="rounded-xl border border-white/[0.08] bg-[#171029] p-3">
+                  <span className="block text-[10.5px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Personal Notes
+                  </span>
+                  <p className="text-xs leading-relaxed text-slate-300 whitespace-pre-line">
+                    {game.notes}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Footer */}
           <div className="border-t border-white/[0.08] bg-[#0B0716]/90 p-3 shrink-0">
-            {isRecommendedUpcoming ? (
-              <button
-                type="button"
-                onClick={() => onAddRecommended?.(recommendedGame, 'upcoming')}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-[#FF9F43] via-[#FF7B54] to-[#FF2E97] px-3 py-2 text-xs font-semibold text-white hover:brightness-110 transition-all"
-              >
-                <Clock className="w-3.5 h-3.5" />
-                <span>Add to Upcoming</span>
-              </button>
+            {isRecommendedPreview && recommendedGame ? (
+              isRecommendedUpcoming ? (
+                <button
+                  type="button"
+                  onClick={() => onAddRecommended?.(recommendedGame, 'upcoming')}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-[#FF9F43] via-[#FF7B54] to-[#FF2E97] px-3 py-2 text-xs font-semibold text-white hover:brightness-110 transition-all"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Add to Upcoming</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onAddRecommended?.(recommendedGame, 'in_queue')}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-[#FF2E97] via-[#FF5E7E] to-[#FF9F43] px-3 py-2 text-xs font-semibold text-white hover:brightness-110 transition-all"
+                >
+                  <ListPlus className="w-3.5 h-3.5" />
+                  <span>Add to Queue</span>
+                </button>
+              )
             ) : (
-              <button
-                type="button"
-                onClick={() => onAddRecommended?.(recommendedGame, 'in_queue')}
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-[#FF2E97] via-[#FF5E7E] to-[#FF9F43] px-3 py-2 text-xs font-semibold text-white hover:brightness-110 transition-all"
-              >
-                <ListPlus className="w-3.5 h-3.5" />
-                <span>Add to Queue</span>
-              </button>
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => onSwitchDrawerMode?.('edit', false)}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-[#FF2E97] via-[#FF5E7E] to-[#FF9F43] px-3 py-2 text-xs font-semibold text-white hover:brightness-110 transition-all"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Details</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-xl border border-white/[0.1] bg-white/[0.05] px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-white/[0.1] transition-colors"
+                >
+                  Done
+                </button>
+              </div>
             )}
           </div>
         </aside>
@@ -1154,15 +1556,34 @@ export function GameDetailDrawer({
 
       {/* Scrollable Content */}
       <div className="relative z-10 flex-1 overflow-y-auto px-4 py-4 space-y-4 bg-[#120C21]/85 backdrop-blur-md">
-        {/* Top Portrait Box Art + Summary */}
+        {/* Top Portrait Box Art (clickable/tappable shortcut to Game Preview) + Summary */}
         <div className="flex gap-3.5">
           <div className={variant === 'inline' ? 'w-28 shrink-0' : 'w-36 shrink-0'}>
-            <GameCoverArt
-              title={title || game.title}
-              coverUrl={game.coverUrl}
-              customCoverUrl={customCoverUrl.trim() || null}
-              className="rounded-xl border border-white/[0.1] shadow-xl"
-            />
+            <button
+              type="button"
+              onClick={() => {
+                if (variant === 'drawer') {
+                  onSwitchDrawerMode?.('preview', true);
+                } else {
+                  onCollapseDetails?.();
+                  openShowcaseNow();
+                }
+              }}
+              aria-label={`Open Game Preview for ${title || game.title}`}
+              title="Tap to open Game Preview"
+              className="group/edit-cover relative block w-full overflow-hidden rounded-xl border border-white/[0.12] shadow-xl hover:border-[#00F0FF]/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF] transition-colors cursor-pointer"
+            >
+              <GameCoverArt
+                title={title || game.title}
+                coverUrl={game.coverUrl}
+                customCoverUrl={customCoverUrl.trim() || null}
+                className="w-full"
+              />
+              <span className="pointer-events-none absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/45 bg-black/75 px-1.5 py-0.5 text-[10px] font-semibold text-[#9CF7FF] backdrop-blur-sm">
+                <Film className="w-2.5 h-2.5" />
+                <span>Preview</span>
+              </span>
+            </button>
           </div>
 
           <div className="flex flex-1 flex-col justify-between min-w-0">
@@ -1209,11 +1630,21 @@ export function GameDetailDrawer({
 
             <div className="pt-2">
               <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                Your Vibe
+                {ratingSystem === 'stars'
+                  ? 'Star Rating (1–5)'
+                  : ratingSystem === 'ten_point'
+                    ? 'Score (1–10)'
+                    : 'Your Vibe'}
               </label>
-              <SentimentToggle
+              <RatingSelector
+                ratingSystem={ratingSystem}
                 sentiment={game.sentiment}
-                onToggle={(val) => onToggleSentiment(game.id, val)}
+                starRating={game.starRating}
+                scoreRating={game.scoreRating}
+                variant="form"
+                onToggleSentiment={(val) => onToggleSentiment(game.id, val)}
+                onSetStarRating={(stars) => onSetStarRating?.(game.id, stars)}
+                onSetScoreRating={(score) => onSetScoreRating?.(game.id, score)}
               />
             </div>
 
@@ -1450,7 +1881,7 @@ export function GameDetailDrawer({
     >
       <aside
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full max-w-md flex-col border-l border-[#FF2E97]/25 bg-[#120C21] shadow-2xl"
+        className="flex h-full w-full max-w-md flex-col border-l border-[#FF2E97]/25 bg-[#120C21] shadow-2xl vp-drawer-safe"
       >
         {panelBody}
       </aside>

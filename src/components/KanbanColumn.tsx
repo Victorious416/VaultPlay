@@ -1,5 +1,9 @@
 import { useDroppable } from '@dnd-kit/core';
-import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
+import {
+  SortableContext,
+  rectSortingStrategy,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
 import { ArrowUpDown, ChevronDown, ChevronUp, Inbox } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
@@ -7,18 +11,24 @@ import {
   type CategorySortMode,
   type GameItem,
   type GameStatus,
+  type LayoutMode,
+  type RatingSystem,
   type Sentiment,
 } from '../../shared/types';
 import { KanbanGameCard } from './KanbanGameCard';
 
 const GROUP_VISIBLE_LIMIT = 6;
+const COVERS_VISIBLE_LIMIT = 12;
 
 interface KanbanColumnProps {
   status: GameStatus;
   label: string;
   accent: string;
   games: GameItem[];
-  totalCountInStatus: number;
+  orderedIdsInStatus: string[];
+  layoutMode?: LayoutMode;
+  ratingSystem?: RatingSystem;
+  dragDisabled?: boolean;
   selectedGameId: string | null;
   sortMode: CategorySortMode;
   isPausedColumn?: boolean;
@@ -27,11 +37,14 @@ interface KanbanColumnProps {
   onChangeSortMode: (mode: CategorySortMode) => void;
   onToggleCollapse?: () => void;
   onSelectGame: (game: GameItem) => void;
+  onPreviewGame?: (game: GameItem) => void;
   onEditGame: (game: GameItem) => void;
   onToggleSentiment: (gameId: string, sentiment: Exclude<Sentiment, null>) => void;
+  onSetStarRating?: (gameId: string, stars: number | null) => void;
+  onSetScoreRating?: (gameId: string, score: number | null) => void;
   onTogglePlatinum: (gameId: string) => void;
   onMoveStatus: (gameId: string, status: GameStatus) => void;
-  onMoveBoundary: (gameId: string, boundary: 'top' | 'bottom') => void;
+  onMoveStep: (gameId: string, direction: 'up' | 'down') => void;
   onDeleteGame: (gameId: string) => void;
 }
 
@@ -40,7 +53,10 @@ export function KanbanColumn({
   label,
   accent,
   games,
-  totalCountInStatus,
+  orderedIdsInStatus,
+  layoutMode = 'hybrid',
+  ratingSystem = 'reactions',
+  dragDisabled = false,
   selectedGameId,
   sortMode,
   isPausedColumn = false,
@@ -49,11 +65,14 @@ export function KanbanColumn({
   onChangeSortMode,
   onToggleCollapse,
   onSelectGame,
+  onPreviewGame,
   onEditGame,
   onToggleSentiment,
+  onSetStarRating,
+  onSetScoreRating,
   onTogglePlatinum,
   onMoveStatus,
-  onMoveBoundary,
+  onMoveStep,
   onDeleteGame,
 }: KanbanColumnProps) {
   const { setNodeRef, isOver } = useDroppable({
@@ -67,17 +86,18 @@ export function KanbanColumn({
   const highlighted = isOver || isActiveDropTarget;
 
   const [isListExpanded, setIsListExpanded] = useState(false);
+  const visibleLimit = layoutMode === 'covers' ? COVERS_VISIBLE_LIMIT : GROUP_VISIBLE_LIMIT;
 
   useEffect(() => {
-    if (games.length <= GROUP_VISIBLE_LIMIT) {
+    if (games.length <= visibleLimit) {
       setIsListExpanded(false);
     }
-  }, [games.length]);
+  }, [games.length, visibleLimit]);
 
-  const hasOverflow = games.length > GROUP_VISIBLE_LIMIT;
+  const hasOverflow = games.length > visibleLimit;
   const visibleGames =
-    hasOverflow && !isListExpanded ? games.slice(0, GROUP_VISIBLE_LIMIT) : games;
-  const hiddenCount = games.length - GROUP_VISIBLE_LIMIT;
+    hasOverflow && !isListExpanded ? games.slice(0, visibleLimit) : games;
+  const hiddenCount = games.length - visibleLimit;
 
   // Slim collapsed bar for Paused / Dropped (remains a valid drop target!)
   if (isPausedColumn && isCollapsed) {
@@ -209,11 +229,13 @@ export function KanbanColumn({
         </div>
       </header>
 
-      {/* Vertical List of Single-Line Game Rows */}
-      <div className="flex flex-col gap-1 p-1.5">
+      {/* Items: Vertical List (Hybrid / Lanes) or 3:4 Portrait Grid (Covers) */}
+      <div className="flex flex-col gap-1 p-1 sm:p-1.5">
         <SortableContext
           items={visibleGames.map((g) => g.id)}
-          strategy={verticalListSortingStrategy}
+          strategy={
+            layoutMode === 'covers' ? rectSortingStrategy : verticalListSortingStrategy
+          }
         >
           {visibleGames.length === 0 ? (
             <div
@@ -225,25 +247,71 @@ export function KanbanColumn({
             >
               <Inbox className="w-3.5 h-3.5 opacity-70" />
               <p className="text-xs font-medium">
-                {highlighted ? `Drop into ${label}` : `No games in ${label} — drag a row here or click + Add Game`}
+                {highlighted ? `Drop into ${label}` : `No games in ${label} — drag a game here or click + Add Game`}
               </p>
             </div>
+          ) : layoutMode === 'covers' ? (
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-2.5 p-1">
+              {visibleGames.map((game) => {
+                const laneIndex = orderedIdsInStatus.indexOf(game.id);
+                const canMoveUp = laneIndex > 0;
+                const canMoveDown =
+                  laneIndex !== -1 && laneIndex < orderedIdsInStatus.length - 1;
+                return (
+                  <KanbanGameCard
+                    key={game.id}
+                    game={game}
+                    layoutMode="covers"
+                    ratingSystem={ratingSystem}
+                    canMoveUp={canMoveUp}
+                    canMoveDown={canMoveDown}
+                    dragDisabled={dragDisabled}
+                    isSelected={selectedGameId === game.id}
+                    onSelect={onSelectGame}
+                    onPreview={onPreviewGame}
+                    onEdit={onEditGame}
+                    onToggleSentiment={onToggleSentiment}
+                    onSetStarRating={onSetStarRating}
+                    onSetScoreRating={onSetScoreRating}
+                    onTogglePlatinum={onTogglePlatinum}
+                    onMoveStatus={onMoveStatus}
+                    onMoveStep={onMoveStep}
+                    onDelete={onDeleteGame}
+                  />
+                );
+              })}
+            </div>
           ) : (
-            visibleGames.map((game) => (
-              <KanbanGameCard
-                key={game.id}
-                game={game}
-                canReorderBoundary={totalCountInStatus > 1}
-                isSelected={selectedGameId === game.id}
-                onSelect={onSelectGame}
-                onEdit={onEditGame}
-                onToggleSentiment={onToggleSentiment}
-                onTogglePlatinum={onTogglePlatinum}
-                onMoveStatus={onMoveStatus}
-                onMoveBoundary={onMoveBoundary}
-                onDelete={onDeleteGame}
-              />
-            ))
+            <div className="flex flex-col gap-0.5 sm:gap-1">
+              {visibleGames.map((game) => {
+                const laneIndex = orderedIdsInStatus.indexOf(game.id);
+                const canMoveUp = laneIndex > 0;
+                const canMoveDown =
+                  laneIndex !== -1 && laneIndex < orderedIdsInStatus.length - 1;
+                return (
+                  <KanbanGameCard
+                    key={game.id}
+                    game={game}
+                    layoutMode={layoutMode}
+                    ratingSystem={ratingSystem}
+                    canMoveUp={canMoveUp}
+                    canMoveDown={canMoveDown}
+                    dragDisabled={dragDisabled}
+                    isSelected={selectedGameId === game.id}
+                    onSelect={onSelectGame}
+                    onPreview={onPreviewGame}
+                    onEdit={onEditGame}
+                    onToggleSentiment={onToggleSentiment}
+                    onSetStarRating={onSetStarRating}
+                    onSetScoreRating={onSetScoreRating}
+                    onTogglePlatinum={onTogglePlatinum}
+                    onMoveStatus={onMoveStatus}
+                    onMoveStep={onMoveStep}
+                    onDelete={onDeleteGame}
+                  />
+                );
+              })}
+            </div>
           )}
         </SortableContext>
 

@@ -2,7 +2,7 @@ import {
   DndContext,
   DragOverlay,
   KeyboardSensor,
-  PointerSensor,
+  MouseSensor,
   closestCorners,
   pointerWithin,
   useSensor,
@@ -13,15 +13,19 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/core';
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   GAME_STATUSES,
   type CategorySortMode,
   type GameItem,
   type GameStatus,
+  type LayoutMode,
+  type RatingSystem,
   type Sentiment,
 } from '../../shared/types';
+import { isNativeCapacitorApp } from '../api/client';
 import { moveOrReorderGames, sortGamesForCategory } from '../hooks/useLibrary';
+import { getVisibleCategoryStatuses } from '../utils/preferences';
 import { KanbanColumn } from './KanbanColumn';
 import { KanbanGameCard } from './KanbanGameCard';
 
@@ -31,18 +35,27 @@ interface KanbanBoardProps {
   allGames: GameItem[];
   filteredIds: Set<string>;
   selectedGameId: string | null;
+  layoutMode?: LayoutMode;
+  ratingSystem?: RatingSystem;
+  hiddenCategories?: GameStatus[];
+  autoHideEmptyCategories?: boolean;
   categorySorts?: Partial<Record<GameStatus, CategorySortMode>>;
   pausedColumnCollapsed: boolean;
   onChangeCategorySort: (status: GameStatus, mode: CategorySortMode) => void;
   onTogglePausedCollapsed: () => void;
   onCommitReorder: (nextGames: GameItem[]) => void;
   onSelectGame: (game: GameItem) => void;
+  onPreviewGame?: (game: GameItem) => void;
   onEditGame: (game: GameItem) => void;
   onToggleSentiment: (gameId: string, sentiment: Exclude<Sentiment, null>) => void;
+  onSetStarRating?: (gameId: string, stars: number | null) => void;
+  onSetScoreRating?: (gameId: string, score: number | null) => void;
   onTogglePlatinum: (gameId: string) => void;
   onMoveStatus: (gameId: string, status: GameStatus) => void;
-  onMoveBoundary: (gameId: string, boundary: 'top' | 'bottom') => void;
+  onMoveStep: (gameId: string, direction: 'up' | 'down') => void;
   onDeleteGame: (gameId: string) => void;
+  onOpenSettings?: () => void;
+  onOpenAddModal?: () => void;
 }
 
 const customCollisionDetection: CollisionDetection = (args) => {
@@ -57,26 +70,53 @@ export function KanbanBoard({
   allGames,
   filteredIds,
   selectedGameId,
+  layoutMode = 'hybrid',
+  ratingSystem = 'reactions',
+  hiddenCategories = [],
+  autoHideEmptyCategories = false,
   categorySorts,
   pausedColumnCollapsed,
   onChangeCategorySort,
   onTogglePausedCollapsed,
   onCommitReorder,
   onSelectGame,
+  onPreviewGame,
   onEditGame,
   onToggleSentiment,
+  onSetStarRating,
+  onSetScoreRating,
   onTogglePlatinum,
   onMoveStatus,
-  onMoveBoundary,
+  onMoveStep,
   onDeleteGame,
+  onOpenSettings,
+  onOpenAddModal,
 }: KanbanBoardProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [dragStartStatus, setDragStartStatus] = useState<GameStatus | null>(null);
   const [draftGames, setDraftGames] = useState<GameItem[] | null>(null);
   const [activeOverStatus, setActiveOverStatus] = useState<GameStatus | null>(null);
+  const [isMobileDragDisabled, setIsMobileDragDisabled] = useState<boolean>(() => {
+    if (isNativeCapacitorApp()) return true;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(max-width: 639px)').matches;
+  });
+
+  useEffect(() => {
+    if (isNativeCapacitorApp()) {
+      setIsMobileDragDisabled(true);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const handleChange = () => setIsMobileDragDisabled(mq.matches);
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
 
   const sensors = useSensors(
-    useSensor(PointerSensor, {
+    useSensor(MouseSensor, {
       activationConstraint: {
         distance: 6,
       },
@@ -213,9 +253,40 @@ export function KanbanBoard({
     setActiveOverStatus(null);
   };
 
+  const countsByStatus = useMemo(() => {
+    const counts: Record<GameStatus, number> = {
+      now_playing: 0,
+      in_queue: 0,
+      upcoming: 0,
+      completed: 0,
+      paused_dropped: 0,
+    };
+    for (const game of workingGames) {
+      if (filteredIds.has(game.id)) {
+        counts[game.status] = (counts[game.status] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [workingGames, filteredIds]);
+
+  const visibleStatusKeys = useMemo(
+    () =>
+      new Set(
+        getVisibleCategoryStatuses({
+          hiddenCategories,
+          autoHideEmptyCategories,
+          countsByStatus,
+          isDragging: activeId !== null,
+        })
+      ),
+    [hiddenCategories, autoHideEmptyCategories, countsByStatus, activeId]
+  );
+
+  const visibleStatuses = GAME_STATUSES.filter((s) => visibleStatusKeys.has(s.key));
+
   return (
     <DndContext
-      sensors={sensors}
+      sensors={isMobileDragDisabled ? [] : sensors}
       collisionDetection={customCollisionDetection}
       onDragStart={handleDragStart}
       onDragOver={handleDragOver}
@@ -223,55 +294,97 @@ export function KanbanBoard({
       onDragCancel={handleDragCancel}
     >
       <div className="shrink-0 min-w-0 flex flex-col gap-1.5 pb-1">
-        {GAME_STATUSES.map((statusMeta) => {
-          const sortMode = categorySorts?.[statusMeta.key] ?? 'manual';
-          const effectiveSort =
-            activeId !== null && dragStartStatus === statusMeta.key ? 'manual' : sortMode;
-          const allInColumn = sortGamesForCategory(
-            workingGames.filter((g) => g.status === statusMeta.key),
-            effectiveSort
-          );
-          const visibleInColumn = allInColumn.filter((g) => filteredIds.has(g.id));
-          const isPaused = statusMeta.key === 'paused_dropped';
+        {visibleStatuses.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/[0.12] bg-[#120C21]/75 px-5 py-10 text-center">
+            <p className="text-sm font-semibold text-slate-200">
+              No visible categories right now
+            </p>
+            <p className="max-w-sm text-xs text-slate-400">
+              {hiddenCategories.length === GAME_STATUSES.length
+                ? 'All categories are currently hidden in Settings.'
+                : 'No games match the current filters or auto-hide empty categories is enabled.'}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="rounded-lg border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-3 py-1.5 text-xs font-semibold text-[#9CF7FF] hover:bg-[#00F0FF]/25 transition-colors"
+                >
+                  Open Settings
+                </button>
+              )}
+              {onOpenAddModal && (
+                <button
+                  type="button"
+                  onClick={onOpenAddModal}
+                  className="rounded-lg bg-gradient-to-r from-[#FF2E97] to-[#FF9F43] px-3 py-1.5 text-xs font-semibold text-white hover:brightness-110 transition-all"
+                >
+                  + Add Game
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          visibleStatuses.map((statusMeta) => {
+            const sortMode = categorySorts?.[statusMeta.key] ?? 'manual';
+            const effectiveSort =
+              activeId !== null && dragStartStatus === statusMeta.key ? 'manual' : sortMode;
+            const allInColumn = sortGamesForCategory(
+              workingGames.filter((g) => g.status === statusMeta.key),
+              effectiveSort
+            );
+            const visibleInColumn = allInColumn.filter((g) => filteredIds.has(g.id));
+            const isPaused = statusMeta.key === 'paused_dropped';
 
-          return (
-            <KanbanColumn
-              key={statusMeta.key}
-              status={statusMeta.key}
-              label={statusMeta.label}
-              accent={statusMeta.accent}
-              games={visibleInColumn}
-              totalCountInStatus={allInColumn.length}
-              selectedGameId={selectedGameId}
-              sortMode={sortMode}
-              isPausedColumn={isPaused}
-              isCollapsed={isPaused && pausedColumnCollapsed}
-              isActiveDropTarget={activeId !== null && activeOverStatus === statusMeta.key}
-              onChangeSortMode={(mode) => onChangeCategorySort(statusMeta.key, mode)}
-              onToggleCollapse={isPaused ? onTogglePausedCollapsed : undefined}
-              onSelectGame={onSelectGame}
-              onEditGame={onEditGame}
-              onToggleSentiment={onToggleSentiment}
-              onTogglePlatinum={onTogglePlatinum}
-              onMoveStatus={onMoveStatus}
-              onMoveBoundary={onMoveBoundary}
-              onDeleteGame={onDeleteGame}
-            />
-          );
-        })}
+            return (
+              <KanbanColumn
+                key={statusMeta.key}
+                status={statusMeta.key}
+                label={statusMeta.label}
+                accent={statusMeta.accent}
+                games={visibleInColumn}
+                orderedIdsInStatus={allInColumn.map((g) => g.id)}
+                layoutMode={layoutMode}
+                ratingSystem={ratingSystem}
+                dragDisabled={isMobileDragDisabled}
+                selectedGameId={selectedGameId}
+                sortMode={sortMode}
+                isPausedColumn={isPaused}
+                isCollapsed={isPaused && pausedColumnCollapsed}
+                isActiveDropTarget={activeId !== null && activeOverStatus === statusMeta.key}
+                onChangeSortMode={(mode) => onChangeCategorySort(statusMeta.key, mode)}
+                onToggleCollapse={isPaused ? onTogglePausedCollapsed : undefined}
+                onSelectGame={onSelectGame}
+                onPreviewGame={onPreviewGame}
+                onEditGame={onEditGame}
+                onToggleSentiment={onToggleSentiment}
+                onSetStarRating={onSetStarRating}
+                onSetScoreRating={onSetScoreRating}
+                onTogglePlatinum={onTogglePlatinum}
+                onMoveStatus={onMoveStatus}
+                onMoveStep={onMoveStep}
+                onDeleteGame={onDeleteGame}
+              />
+            );
+          })
+        )}
       </div>
 
       <DragOverlay dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }}>
         {activeGame ? (
-          <div className="w-[min(740px,88vw)]">
+          <div className={layoutMode === 'covers' ? 'w-[140px]' : 'w-[min(740px,88vw)]'}>
             <KanbanGameCard
               game={activeGame}
-              canReorderBoundary={false}
+              layoutMode={layoutMode}
+              ratingSystem={ratingSystem}
+              canMoveUp={false}
+              canMoveDown={false}
               isOverlay
               onSelect={() => {}}
               onToggleSentiment={() => {}}
               onMoveStatus={() => {}}
-              onMoveBoundary={() => {}}
+              onMoveStep={() => {}}
               onDelete={() => {}}
             />
           </div>

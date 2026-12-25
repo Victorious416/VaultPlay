@@ -32,6 +32,22 @@ export const PLATFORMS: { key: PlatformKey; label: string }[] = [
 
 export type Sentiment = 'love' | 'like' | 'dislike' | null;
 
+export type LayoutMode = 'hybrid' | 'covers' | 'lanes';
+
+export type RatingSystem = 'reactions' | 'stars' | 'ten_point';
+
+export const LAYOUT_MODES: Array<{ key: LayoutMode; label: string; description: string }> = [
+  { key: 'hybrid', label: 'Hybrid', description: 'Rows with thumbnails' },
+  { key: 'covers', label: 'Covers', description: '3:4 poster grid' },
+  { key: 'lanes', label: 'Lanes', description: 'Compact text rows' },
+];
+
+export const RATING_SYSTEMS: Array<{ key: RatingSystem; label: string; description: string }> = [
+  { key: 'reactions', label: 'Reactions', description: 'Love / Like / Dislike' },
+  { key: 'stars', label: 'Stars', description: '1–5 star rating' },
+  { key: 'ten_point', label: '10-Point', description: '1–10 numeric score' },
+];
+
 export type CategorySortMode =
   | 'manual'
   | 'name_asc'
@@ -61,6 +77,8 @@ export interface GameItem {
   firstReleaseTimestamp: number | null; // Unix epoch ms
   releaseDateHuman: string | null; // e.g., "Nov 2027" or "TBA"
   sentiment: Sentiment;
+  starRating?: number | null; // 1–5 (preserved independently of sentiment & scoreRating)
+  scoreRating?: number | null; // 1–10 (preserved independently of sentiment & starRating)
   platinumed?: boolean;
   summary?: string | null;
   videoUrl?: string | null;
@@ -75,6 +93,13 @@ export interface UserPreferences {
   categorySorts?: Partial<Record<GameStatus, CategorySortMode>>;
   recommendedCollapsed?: boolean;
   dismissedRecommendationIds?: number[];
+  layoutMode?: LayoutMode;
+  ratingSystem?: RatingSystem;
+  hiddenCategories?: GameStatus[];
+  autoHideEmptyCategories?: boolean;
+  showRecommendations?: boolean;
+  rightPanelOpen?: boolean;
+  uiZoomPercent?: number;
 }
 
 export interface LibraryState {
@@ -116,7 +141,7 @@ export interface CatalogSearchResponse {
 
 export interface IgdbStatusResponse {
   igdbConfigured: boolean;
-  credentialSource: 'ui_config' | 'env' | 'none';
+  credentialSource: 'ui_config' | 'env' | 'cloud_function' | 'none';
   maskedClientId: string | null;
   connectionState: 'connected' | 'untested' | 'fallback' | 'error';
   activeProvider: 'igdb' | 'cheapshark';

@@ -1,0 +1,24 @@
+export const ROW_LONG_PRESS_MS = 475;
+export const ROW_LONG_PRESS_MOVE_TOLERANCE_PX = 9;
+
+/**
+ * Returns true when touch movement exceeds the allowed jitter radius during a long-press,
+ * cancelling the hold timer so scrolling or dragging proceeds cleanly.
+ */
+export function hasExceededLongPressMoveTolerance(
+  startX: number,
+  startY: number,
+  currentX: number,
+  currentY: number,
+  tolerancePx = ROW_LONG_PRESS_MOVE_TOLERANCE_PX
+): boolean {
+  if (
+    !Number.isFinite(startX) ||
+    !Number.isFinite(startY) ||
+    !Number.isFinite(currentX) ||
+    !Number.isFinite(currentY)
+  ) {
+    return true;
+  }
+  return Math.hypot(currentX - startX, currentY - startY) > tolerancePx;
+}

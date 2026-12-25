@@ -22,16 +22,68 @@ import {
 } from '../server/runtimePaths.js';
 import { LIBRARY_FILENAME, LibraryStorage } from '../server/storage.js';
 import { TwitchTokenManager, type FetchLike } from '../server/twitchAuth.js';
-import type { GameItem, RecommendedGame } from '../shared/types.js';
-import { moveOrReorderGames, sortGamesForCategory } from '../src/hooks/useLibrary.js';
+import { sanitizeLibraryPayload } from '../shared/librarySanitizer.js';
+import type { GameItem, LibraryState, RecommendedGame } from '../shared/types.js';
+import {
+  API_BASE_URL_CHANGED_EVENT,
+  API_BASE_URL_STORAGE_KEY,
+  LOCAL_BACKEND_OVERRIDE_KEY,
+  getStoredApiBaseUrl,
+  resolveApiUrl,
+  setStoredApiBaseUrl,
+  shouldUseCloudIgdbProxy,
+  validateApiBaseUrl,
+} from '../src/api/client.js';
+import {
+  cloudCheckIgdbStatus,
+  cloudGetPreviewMedia,
+  cloudGetRecommendations,
+  cloudSearchCatalog,
+  cloudTestIgdbConnection,
+  resetIgdbCloudClientState,
+} from '../src/api/igdbCloudClient.js';
+import { formatFirebaseAuthError } from '../src/hooks/useAuth.js';
+import {
+  moveGameStepInCategory,
+  moveOrReorderGames,
+  sortGamesForCategory,
+} from '../src/hooks/useLibrary.js';
+import {
+  IGDB_FUNCTIONS_REGION,
+  IGDB_PROXY_FUNCTION_NAME,
+  signInWithGoogleFirebase,
+  signOutFirebase,
+  type GoogleSignInDeps,
+} from '../src/lib/firebase.js';
+import {
+  computeFirestoreSyncBatch,
+  deserializeGameFromFirestore,
+  serializeComparableUserDoc,
+  serializeGameForFirestore,
+} from '../src/lib/firestoreLibrary.js';
+import { resolveBackNavigationAction } from '../src/utils/backNavigation.js';
+import {
+  ROW_LONG_PRESS_MS,
+  hasExceededLongPressMoveTolerance,
+} from '../src/utils/longPress.js';
+import {
+  DEFAULT_UI_ZOOM,
+  clampUiZoomPercent,
+  getVisibleCategoryStatuses,
+  matchesNumericRatingFilter,
+  stepUiZoomPercent,
+} from '../src/utils/preferences.js';
 import {
   buildShuffledSpotlightDeck,
   buildSmartSpotlightDeck,
   computeSmartCategoryCadence,
+  computeSpotlightDragOffset,
+  detectSwipeAxis,
   filterEligibleRecommendations,
   fisherYatesShuffle,
   formatGenreLabel,
   reconcileSpotlightDeck,
+  resolveSpotlightSwipeAction,
 } from '../src/utils/recommendations.js';
 import { formatReleaseDatePill, isFutureRelease } from '../src/utils/releaseDate.js';
 import { parseVideoSource } from '../src/utils/video.js';
@@ -1488,5 +1540,784 @@ describe('12. Packaged Portable vs Dev Runtime Path & .env Resolution', () => {
       if (prevSecret !== undefined) process.env.IGDB_CLIENT_SECRET = prevSecret;
       else delete process.env.IGDB_CLIENT_SECRET;
     }
+  });
+});
+
+describe('13. Configurable API Base URL Normalization & Resolution', () => {
+  it('validates, normalizes, persists, clears, and resolves apiBaseUrl without hardcoding any IP', () => {
+    expect(validateApiBaseUrl('')).toEqual({ ok: true, normalized: '' });
+    expect(validateApiBaseUrl('   ')).toEqual({ ok: true, normalized: '' });
+    expect(validateApiBaseUrl('192.168.10.20:3001')).toEqual({
+      ok: true,
+      normalized: 'http://192.168.10.20:3001',
+    });
+    expect(validateApiBaseUrl('http://192.168.10.20:3001/api/')).toEqual({
+      ok: true,
+      normalized: 'http://192.168.10.20:3001',
+    });
+    expect(validateApiBaseUrl('https://vaultplay.local:8443/')).toEqual({
+      ok: true,
+      normalized: 'https://vaultplay.local:8443',
+    });
+    expect(validateApiBaseUrl('ftp://192.168.10.20:3001').ok).toBe(false);
+    expect(validateApiBaseUrl('javascript:alert(1)').ok).toBe(false);
+    expect(validateApiBaseUrl('http://').ok).toBe(false);
+
+    // Mock window + localStorage cleanly in Node environment
+    const store = new Map<string, string>();
+    const dispatched: string[] = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+      dispatchEvent: (event: Event) => {
+        dispatched.push(event.type);
+        return true;
+      },
+    };
+
+    try {
+      // Unset default stays relative for web & Electron
+      expect(getStoredApiBaseUrl()).toBe('');
+      expect(resolveApiUrl('/api/library')).toBe('/api/library');
+
+      // Saving normalizes and persists to localStorage and emits change event
+      expect(setStoredApiBaseUrl('192.168.10.20:3001/api/')).toBe('http://192.168.10.20:3001');
+      expect(store.get(API_BASE_URL_STORAGE_KEY)).toBe('http://192.168.10.20:3001');
+      expect(getStoredApiBaseUrl()).toBe('http://192.168.10.20:3001');
+      expect(resolveApiUrl('/api/library')).toBe('http://192.168.10.20:3001/api/library');
+      expect(resolveApiUrl('api/health')).toBe('http://192.168.10.20:3001/api/health');
+      expect(dispatched).toEqual([API_BASE_URL_CHANGED_EVENT]);
+
+      // Clearing resets to relative /api path
+      expect(setStoredApiBaseUrl('')).toBe('');
+      expect(store.has(API_BASE_URL_STORAGE_KEY)).toBe(false);
+      expect(resolveApiUrl('/api/library')).toBe('/api/library');
+      expect(dispatched).toEqual([API_BASE_URL_CHANGED_EVENT, API_BASE_URL_CHANGED_EVENT]);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});
+
+describe('14. Spotlight Touch Swipe Direction, Axis Lock & Threshold Logic', () => {
+  it('resolves swipe left/right above 50px threshold and ignores taps, vertical scrolls, and short decks', () => {
+    // Axis lock behavior
+    expect(detectSwipeAxis(3, 4)).toBe('undecided');
+    expect(detectSwipeAxis(-10, 4)).toBe('horizontal');
+    expect(detectSwipeAxis(6, 12)).toBe('vertical');
+    expect(detectSwipeAxis(10, 10)).toBe('vertical');
+
+    // Horizontal swipes meeting the 50px threshold
+    expect(resolveSpotlightSwipeAction(-60, 12, 5)).toBe('next');
+    expect(resolveSpotlightSwipeAction(-50, 10, 5)).toBe('next');
+    expect(resolveSpotlightSwipeAction(64, -15, 5)).toBe('prev');
+    expect(resolveSpotlightSwipeAction(50, 5, 5)).toBe('prev');
+
+    // Accidental taps or short drags below 50px
+    expect(resolveSpotlightSwipeAction(-49, 0, 5)).toBeNull();
+    expect(resolveSpotlightSwipeAction(49, 0, 5)).toBeNull();
+    expect(resolveSpotlightSwipeAction(12, 3, 5)).toBeNull();
+    expect(resolveSpotlightSwipeAction(0, 0, 5)).toBeNull();
+
+    // Vertical or diagonal-vertical gestures
+    expect(resolveSpotlightSwipeAction(-70, 80, 5)).toBeNull();
+    expect(resolveSpotlightSwipeAction(55, -55, 5)).toBeNull();
+
+    // Single-item or empty decks never swipe
+    expect(resolveSpotlightSwipeAction(-100, 0, 1)).toBeNull();
+    expect(resolveSpotlightSwipeAction(100, 0, 0)).toBeNull();
+
+    // Damped & clamped drag feedback offset
+    expect(computeSpotlightDragOffset(0)).toBe(0);
+    expect(computeSpotlightDragOffset(100)).toBeCloseTo(42);
+    expect(computeSpotlightDragOffset(300)).toBe(64);
+    expect(computeSpotlightDragOffset(-300)).toBe(-64);
+  });
+});
+
+describe('15. Game Row Long-Press Move Tolerance', () => {
+  it('uses a 450-500ms hold duration and cancels on scroll/drag beyond 9px', () => {
+    expect(ROW_LONG_PRESS_MS).toBeGreaterThanOrEqual(450);
+    expect(ROW_LONG_PRESS_MS).toBeLessThanOrEqual(500);
+
+    // Minor touch jitter stays within tolerance
+    expect(hasExceededLongPressMoveTolerance(100, 100, 100, 100)).toBe(false);
+    expect(hasExceededLongPressMoveTolerance(100, 100, 105, 105)).toBe(false);
+    expect(hasExceededLongPressMoveTolerance(100, 100, 109, 100)).toBe(false);
+
+    // Scroll / drag past tolerance cancels long-press
+    expect(hasExceededLongPressMoveTolerance(100, 100, 100, 110)).toBe(true);
+    expect(hasExceededLongPressMoveTolerance(100, 100, 110, 100)).toBe(true);
+    expect(hasExceededLongPressMoveTolerance(100, 100, 107, 107)).toBe(true);
+    expect(hasExceededLongPressMoveTolerance(Number.NaN, 100, 100, 100)).toBe(true);
+  });
+});
+
+describe('16. Single-Step Lane Reordering (Move Up / Move Down)', () => {
+  const mkGame = (id: string, title: string, order: number, status: GameItem['status'] = 'in_queue'): GameItem => ({
+    id,
+    title,
+    status,
+    order,
+    platforms: ['pc'],
+    coverUrl: null,
+    customCoverUrl: null,
+    firstReleaseTimestamp: null,
+    releaseDateHuman: null,
+    sentiment: null,
+    notes: '',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  });
+
+  it('swaps a game one slot up/down, no-ops at boundaries, and switches auto-sorted lanes to manual', () => {
+    const games = [
+      mkGame('g1', 'Charlie', 0),
+      mkGame('g2', 'Alpha', 1),
+      mkGame('g3', 'Bravo', 2),
+    ];
+
+    // Move middle item up
+    const upRes = moveGameStepInCategory(games, 'g2', 'up');
+    expect(upRes.changed).toBe(true);
+    expect(upRes.switchedToManual).toBe(false);
+    expect(upRes.games.map((g) => g.id)).toEqual(['g2', 'g1', 'g3']);
+    expect(upRes.games.map((g) => g.order)).toEqual([0, 1, 2]);
+
+    // Move top item up -> graceful no-op
+    const topNoop = moveGameStepInCategory(upRes.games, 'g2', 'up');
+    expect(topNoop.changed).toBe(false);
+
+    // Move bottom item down -> graceful no-op
+    const bottomNoop = moveGameStepInCategory(upRes.games, 'g3', 'down');
+    expect(bottomNoop.changed).toBe(false);
+
+    // Move down inside a name_asc-sorted lane ([Alpha, Bravo, Charlie]) -> switches to manual
+    const sortedDown = moveGameStepInCategory(games, 'g2', 'down', { in_queue: 'name_asc' });
+    expect(sortedDown.changed).toBe(true);
+    expect(sortedDown.switchedToManual).toBe(true);
+    expect(sortedDown.status).toBe('in_queue');
+    expect(sortedDown.games.map((g) => g.title)).toEqual(['Bravo', 'Alpha', 'Charlie']);
+  });
+});
+
+describe('17. Android Back Button Modal Stack Priority', () => {
+  const base = {
+    hasOpenQuickMenu: false,
+    onboardingStep: null as 'storage' | 'igdb' | null,
+    settingsModalOpen: false,
+    addModalOpen: false,
+    mobileDrawerOpen: false,
+    mobileDrawerMode: 'edit' as 'preview' | 'edit',
+    mobilePreviewReturnToEdit: false,
+  };
+
+  it('closes top-most open overlay one step at a time and only exits when none are open', () => {
+    expect(resolveBackNavigationAction(base)).toBe('exit_app');
+
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        hasOpenQuickMenu: true,
+        settingsModalOpen: true,
+      })
+    ).toBe('close_quick_menu');
+
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        onboardingStep: 'storage',
+        settingsModalOpen: true,
+      })
+    ).toBe('block_storage_onboarding');
+
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        onboardingStep: 'igdb',
+        settingsModalOpen: true,
+      })
+    ).toBe('close_igdb_onboarding');
+
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        settingsModalOpen: true,
+        addModalOpen: true,
+        mobileDrawerOpen: true,
+      })
+    ).toBe('close_settings');
+
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        addModalOpen: true,
+        mobileDrawerOpen: true,
+      })
+    ).toBe('close_add_game');
+
+    // Preview opened from Edit Game returns back to Edit Game before closing
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        mobileDrawerOpen: true,
+        mobileDrawerMode: 'preview',
+        mobilePreviewReturnToEdit: true,
+      })
+    ).toBe('return_preview_to_edit');
+
+    // Preview opened directly from row thumbnail or Recommended card closes immediately
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        mobileDrawerOpen: true,
+        mobileDrawerMode: 'preview',
+        mobilePreviewReturnToEdit: false,
+      })
+    ).toBe('close_mobile_drawer');
+
+    // Edit drawer closes directly
+    expect(
+      resolveBackNavigationAction({
+        ...base,
+        mobileDrawerOpen: true,
+        mobileDrawerMode: 'edit',
+      })
+    ).toBe('close_mobile_drawer');
+  });
+});
+
+describe('18. Firebase Auth Error Formatting, Firestore Serialization & Diff Sync', () => {
+  const sampleGame = (overrides: Partial<GameItem> = {}): GameItem => ({
+    id: 'game-1',
+    igdbId: undefined,
+    externalId: undefined,
+    title: 'Astro Bot',
+    status: 'now_playing',
+    order: 0,
+    platforms: ['playstation'],
+    supportedPlatforms: undefined,
+    coverUrl: 'https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co1234.jpg',
+    customCoverUrl: null,
+    firstReleaseTimestamp: Date.UTC(2024, 8, 6),
+    releaseDateHuman: 'Sep 2024',
+    sentiment: null,
+    platinumed: undefined,
+    summary: 'Vibrant 3D platformer.',
+    videoUrl: null,
+    notes: '',
+    isSample: undefined,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  });
+
+  function hasUndefinedDeep(value: unknown): boolean {
+    if (value === undefined) return true;
+    if (Array.isArray(value)) return value.some(hasUndefinedDeep);
+    if (value && typeof value === 'object') {
+      return Object.values(value as Record<string, unknown>).some(hasUndefinedDeep);
+    }
+    return false;
+  }
+
+  it('serializes and deserializes GameItem without any undefined fields and handles optional toggles', () => {
+    const bare = sampleGame();
+    const serializedBare = serializeGameForFirestore(bare);
+    expect(hasUndefinedDeep(serializedBare)).toBe(false);
+    expect('igdbId' in serializedBare).toBe(false);
+    expect('platinumed' in serializedBare).toBe(false);
+    expect('isSample' in serializedBare).toBe(false);
+
+    const withOptionals = sampleGame({
+      igdbId: 305152,
+      externalId: 'igdb:305152',
+      supportedPlatforms: ['playstation'],
+      platinumed: true,
+      sentiment: 'love',
+      isSample: true,
+    });
+    const serializedFull = serializeGameForFirestore(withOptionals);
+    expect(hasUndefinedDeep(serializedFull)).toBe(false);
+    expect(serializedFull.igdbId).toBe(305152);
+    expect(serializedFull.platinumed).toBe(true);
+    expect(serializedFull.isSample).toBe(true);
+
+    const roundTrip = deserializeGameFromFirestore('game-1', serializedFull, 0);
+    expect(roundTrip).not.toBeNull();
+    expect(roundTrip?.title).toBe('Astro Bot');
+    expect(roundTrip?.igdbId).toBe(305152);
+    expect(roundTrip?.platinumed).toBe(true);
+    expect(roundTrip?.sentiment).toBe('love');
+  });
+
+  it('computes minimal Firestore batch diffs for single edits, deletes, and preference changes', () => {
+    const g1 = sampleGame({ id: 'g1', title: 'Alpha', order: 0 });
+    const g2 = sampleGame({ id: 'g2', title: 'Beta', order: 1 });
+    const baseState: LibraryState = {
+      version: 1,
+      seeded: true,
+      games: [g1, g2],
+      preferences: { pausedColumnCollapsed: false },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const remoteMap = new Map<string, string>([
+      [g1.id, JSON.stringify(serializeGameForFirestore(g1))],
+      [g2.id, JSON.stringify(serializeGameForFirestore(g2))],
+    ]);
+    const remotePrefs = serializeComparableUserDoc(baseState);
+
+    // No changes -> 0 writes
+    const noopPlan = computeFirestoreSyncBatch({
+      remoteGamesSerialized: remoteMap,
+      nextGames: [g1, g2],
+      explicitDeletedIds: new Set(),
+      remotePrefsSerialized: remotePrefs,
+      nextState: baseState,
+    });
+    expect(noopPlan.upserts).toHaveLength(0);
+    expect(noopPlan.deletes).toHaveLength(0);
+    expect(noopPlan.userDoc).toBeNull();
+
+    // Rating toggle on 1 game -> 1 upsert, 0 deletes, null userDoc
+    const g1Loved = { ...g1, sentiment: 'love' as const };
+    const singleEditPlan = computeFirestoreSyncBatch({
+      remoteGamesSerialized: remoteMap,
+      nextGames: [g1Loved, g2],
+      explicitDeletedIds: new Set(),
+      remotePrefsSerialized: remotePrefs,
+      nextState: { ...baseState, games: [g1Loved, g2] },
+    });
+    expect(singleEditPlan.upserts.map((u) => u.id)).toEqual(['g1']);
+    expect(singleEditPlan.deletes).toHaveLength(0);
+    expect(singleEditPlan.userDoc).toBeNull();
+
+    // Explicit delete of g2 + preference toggle -> 1 delete + userDoc update
+    const prefChangedState: LibraryState = {
+      ...baseState,
+      games: [g1],
+      preferences: { pausedColumnCollapsed: true },
+    };
+    const deletePlan = computeFirestoreSyncBatch({
+      remoteGamesSerialized: remoteMap,
+      nextGames: [g1],
+      explicitDeletedIds: new Set(['g2']),
+      remotePrefsSerialized: remotePrefs,
+      nextState: prefChangedState,
+    });
+    expect(deletePlan.upserts).toHaveLength(0);
+    expect(deletePlan.deletes).toEqual(['g2']);
+    expect(deletePlan.userDoc).not.toBeNull();
+  });
+
+  it('maps Firebase Auth errors clearly for desktop and Android WebView', () => {
+    expect(formatFirebaseAuthError({ code: 'auth/invalid-credential' })).toMatch(
+      /incorrect email or password/i
+    );
+    expect(formatFirebaseAuthError({ code: 'auth/email-already-in-use' })).toMatch(
+      /already exists/i
+    );
+    expect(
+      formatFirebaseAuthError({ code: 'auth/unauthorized-domain' }, { hostname: '127.0.0.1' })
+    ).toContain('127.0.0.1');
+    expect(
+      formatFirebaseAuthError(
+        { code: 'auth/operation-not-supported-in-this-environment' },
+        { isNativeAndroid: true }
+      )
+    ).toMatch(/Email & Password/i);
+    expect(formatFirebaseAuthError(new Error('GetCredentialCancellationException'))).toMatch(
+      /cancelled/i
+    );
+    expect(formatFirebaseAuthError(new Error('ApiException: 10: developer error'))).toMatch(
+      /SHA-1/i
+    );
+  });
+
+  it('branches Google Sign-In and Sign-Out cleanly between native Android and web/Electron', async () => {
+    const fakeAuth = { name: 'fake-auth' } as unknown as NonNullable<
+      GoogleSignInDeps['authInstance']
+    >;
+    const fakeProvider = { providerId: 'google.com' } as unknown as NonNullable<
+      GoogleSignInDeps['provider']
+    >;
+    const fakeCred = { providerId: 'google.com' } as unknown as ReturnType<
+      NonNullable<GoogleSignInDeps['createGoogleCredential']>
+    >;
+    const fakeUserCred = { user: { uid: 'u1' } } as unknown as Awaited<
+      ReturnType<NonNullable<GoogleSignInDeps['webSignInWithPopup']>>
+    >;
+
+    // Native Android branch: exchanges idToken via signInWithCredential
+    const nativeSignIn = vi.fn().mockResolvedValue({ credential: { idToken: 'tok_123' } });
+    const createCred = vi.fn().mockReturnValue(fakeCred);
+    const webCredSignIn = vi.fn().mockResolvedValue(fakeUserCred);
+    const webPopup = vi.fn();
+
+    const nativeRes = await signInWithGoogleFirebase({
+      isNative: true,
+      authInstance: fakeAuth,
+      provider: fakeProvider,
+      nativeSignInWithGoogle: nativeSignIn,
+      createGoogleCredential: createCred,
+      webSignInWithCredential: webCredSignIn,
+      webSignInWithPopup: webPopup,
+    });
+    expect(nativeRes).toBe(fakeUserCred);
+    expect(nativeSignIn).toHaveBeenCalledTimes(1);
+    expect(createCred).toHaveBeenCalledWith('tok_123');
+    expect(webCredSignIn).toHaveBeenCalledWith(fakeAuth, fakeCred);
+    expect(webPopup).not.toHaveBeenCalled();
+
+    // Native Android missing idToken throws actionable error
+    await expect(
+      signInWithGoogleFirebase({
+        isNative: true,
+        authInstance: fakeAuth,
+        provider: fakeProvider,
+        nativeSignInWithGoogle: vi.fn().mockResolvedValue({ credential: {} }),
+        createGoogleCredential: createCred,
+        webSignInWithCredential: webCredSignIn,
+      })
+    ).rejects.toThrow(/ID token/i);
+
+    // Web/Electron branch: uses signInWithPopup, never calls native plugin
+    const nativeSignInUnused = vi.fn();
+    const webPopupOk = vi.fn().mockResolvedValue(fakeUserCred);
+    const webRes = await signInWithGoogleFirebase({
+      isNative: false,
+      authInstance: fakeAuth,
+      provider: fakeProvider,
+      nativeSignInWithGoogle: nativeSignInUnused,
+      webSignInWithPopup: webPopupOk,
+    });
+    expect(webRes).toBe(fakeUserCred);
+    expect(webPopupOk).toHaveBeenCalledWith(fakeAuth, fakeProvider);
+    expect(nativeSignInUnused).not.toHaveBeenCalled();
+
+    // Native signOut clears both native plugin and JS SDK auth
+    const nativeOut = vi.fn().mockResolvedValue(undefined);
+    const webOut = vi.fn().mockResolvedValue(undefined);
+    await signOutFirebase({
+      isNative: true,
+      authInstance: fakeAuth,
+      nativeSignOut: nativeOut,
+      webSignOut: webOut,
+    });
+    expect(nativeOut).toHaveBeenCalledTimes(1);
+    expect(webOut).toHaveBeenCalledWith(fakeAuth);
+  });
+
+  it('sanitizes library payloads via shared/librarySanitizer.ts', () => {
+    const sanitized = sanitizeLibraryPayload({
+      games: [
+        { title: 'Valid Game', status: 'in_queue', platforms: ['pc', 'invalid'] },
+        { title: '   ', status: 'now_playing' },
+      ],
+      preferences: {
+        pausedColumnCollapsed: true,
+        dismissedRecommendationIds: [12, -1, 12, 'bad'],
+      },
+    });
+    expect(sanitized.games).toHaveLength(1);
+    expect(sanitized.games[0].title).toBe('Valid Game');
+    expect(sanitized.games[0].platforms).toEqual(['pc']);
+    expect(sanitized.preferences.pausedColumnCollapsed).toBe(true);
+    expect(sanitized.preferences.dismissedRecommendationIds).toEqual([12]);
+  });
+});
+
+describe('19. Firebase Cloud Function igdbProxy Client Routing & Mapping', () => {
+  afterEach(() => {
+    resetIgdbCloudClientState();
+  });
+
+  it('targets us-central1 / igdbProxy and routes signed-in users through the Cloud Function', () => {
+    expect(IGDB_FUNCTIONS_REGION).toBe('us-central1');
+    expect(IGDB_PROXY_FUNCTION_NAME).toBe('igdbProxy');
+
+    expect(
+      shouldUseCloudIgdbProxy({
+        firebaseConfigured: true,
+        hasSignedInUser: true,
+        hasFunctions: true,
+        useLocalOverride: false,
+      })
+    ).toBe(true);
+
+    // Falls back to port 3001 when signed out or local testing override is enabled
+    expect(
+      shouldUseCloudIgdbProxy({
+        firebaseConfigured: true,
+        hasSignedInUser: false,
+        hasFunctions: true,
+        useLocalOverride: false,
+      })
+    ).toBe(false);
+
+    expect(
+      shouldUseCloudIgdbProxy({
+        firebaseConfigured: true,
+        hasSignedInUser: true,
+        hasFunctions: true,
+        useLocalOverride: true,
+      })
+    ).toBe(false);
+
+    expect(LOCAL_BACKEND_OVERRIDE_KEY).toBe('vaultplay_use_local_igdb_backend');
+  });
+
+  it('sends { endpoint, query } payloads for search, recommendations, preview media, and status checks', async () => {
+    const calls: Array<{ endpoint: string; query: string }> = [];
+    const mockCallable = vi.fn(async (payload: { endpoint: string; query: string }) => {
+      calls.push(payload);
+      if (payload.query.startsWith('search "Elden')) {
+        return {
+          data: [
+            {
+              id: 119133,
+              name: 'Elden Ring',
+              cover: { image_id: 'co4jni' },
+              platforms: [{ name: 'PlayStation 5', abbreviation: 'PS5' }],
+              first_release_date: 1645747200,
+              summary: 'Action RPG.',
+              videos: [{ video_id: 'E3Huy2cdih0' }],
+            },
+          ],
+        };
+      }
+      if (payload.query.includes('sort hypes desc')) {
+        return {
+          results: [
+            {
+              id: 5001,
+              name: 'Upcoming Epic',
+              cover: { image_id: 'co_up1' },
+              platforms: [{ id: 167, name: 'PlayStation 5' }],
+              hypes: 300,
+              genres: [{ name: 'Adventure' }],
+            },
+          ],
+        };
+      }
+      if (payload.query.includes('sort total_rating desc')) {
+        return [
+          {
+            id: 5002,
+            name: 'Trending Hit',
+            cover: { image_id: 'co_tr1' },
+            platforms: [{ id: 6, name: 'PC' }],
+            total_rating: 90.4,
+            total_rating_count: 50,
+          },
+          {
+            // duplicate id should be deduplicated in combined mode
+            id: 5001,
+            name: 'Upcoming Epic',
+            cover: { image_id: 'co_up1' },
+            platforms: [{ id: 167, name: 'PlayStation 5' }],
+          },
+        ];
+      }
+      if (payload.query.startsWith('where id = 119133;')) {
+        return [{ id: 119133, summary: 'Tarnished journey.', videos: [{ video_id: 'abc123' }] }];
+      }
+      return [{ id: 1, name: 'Health OK' }];
+    });
+
+    const searchRes = await cloudSearchCatalog('Elden Ring', undefined, mockCallable);
+    expect(searchRes.provider).toBe('igdb');
+    expect(searchRes.results).toHaveLength(1);
+    expect(searchRes.results[0].coverUrl).toBe(
+      'https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co4jni.jpg'
+    );
+    expect(searchRes.results[0].platforms).toEqual(['playstation']);
+    expect(searchRes.results[0].videoUrl).toBe('https://www.youtube.com/watch?v=E3Huy2cdih0');
+    expect(calls[0].endpoint).toBe('games');
+
+    const recsRes = await cloudGetRecommendations('combined', undefined, mockCallable);
+    expect(recsRes.igdbConfigured).toBe(true);
+    expect(recsRes.results.map((r) => r.igdbId)).toEqual([5001, 5002]);
+    expect(recsRes.results[1].totalRating).toBe(90);
+
+    const mediaRes = await cloudGetPreviewMedia(
+      { title: 'Elden Ring', igdbId: 119133 },
+      undefined,
+      mockCallable
+    );
+    expect(mediaRes.summary).toBe('Tarnished journey.');
+    expect(mediaRes.videoUrl).toBe('https://www.youtube.com/watch?v=abc123');
+
+    const statusRes = await cloudCheckIgdbStatus({ force: true }, mockCallable);
+    expect(statusRes).toEqual({
+      igdbConfigured: true,
+      credentialSource: 'cloud_function',
+      maskedClientId: null,
+      connectionState: 'connected',
+      activeProvider: 'igdb',
+      lastError: null,
+    });
+
+    const testRes = await cloudTestIgdbConnection(mockCallable);
+    expect(testRes.ok).toBe(true);
+    expect(testRes.status.connectionState).toBe('connected');
+    expect(calls.every((c) => c.endpoint === 'games' && c.query.length > 0)).toBe(true);
+  });
+});
+
+describe('20. Settings Upgrade: Layouts, Non-Destructive Ratings, Visibility & UI Zoom', () => {
+  it('preserves sentiment, starRating, and scoreRating independently across sanitizer and Firestore sync', () => {
+    const rawPayload = {
+      games: [
+        {
+          id: 'multi-rate-1',
+          title: 'Clair Obscur: Expedition 33',
+          status: 'completed',
+          platforms: ['pc', 'playstation'],
+          sentiment: 'love',
+          starRating: 5,
+          scoreRating: 10,
+        },
+        {
+          id: 'multi-rate-bad',
+          title: 'Invalid Bounds Game',
+          status: 'in_queue',
+          platforms: ['switch'],
+          sentiment: 'like',
+          starRating: 9, // out of range -> dropped
+          scoreRating: 0, // out of range -> dropped
+        },
+      ],
+      preferences: {
+        pausedColumnCollapsed: false,
+        layoutMode: 'covers',
+        ratingSystem: 'ten_point',
+        hiddenCategories: ['paused_dropped', 'invalid_status'],
+        autoHideEmptyCategories: true,
+        showRecommendations: false,
+        rightPanelOpen: false,
+        uiZoomPercent: 123, // snaps to 120
+      },
+    };
+
+    const sanitized = sanitizeLibraryPayload(rawPayload);
+    const fullGame = sanitized.games.find((g) => g.id === 'multi-rate-1')!;
+    const badGame = sanitized.games.find((g) => g.id === 'multi-rate-bad')!;
+    expect(fullGame.sentiment).toBe('love');
+    expect(fullGame.starRating).toBe(5);
+    expect(fullGame.scoreRating).toBe(10);
+
+    expect(badGame.sentiment).toBe('like');
+    expect(badGame.starRating).toBeUndefined();
+    expect(badGame.scoreRating).toBeUndefined();
+
+    expect(sanitized.preferences.layoutMode).toBe('covers');
+    expect(sanitized.preferences.ratingSystem).toBe('ten_point');
+    expect(sanitized.preferences.hiddenCategories).toEqual(['paused_dropped']);
+    expect(sanitized.preferences.autoHideEmptyCategories).toBe(true);
+    expect(sanitized.preferences.showRecommendations).toBe(false);
+    expect(sanitized.preferences.rightPanelOpen).toBe(false);
+    expect(sanitized.preferences.uiZoomPercent).toBe(120);
+
+    // Firestore serialization preserves all 3 rating fields and omits invalid/unset ones
+    const serialized = serializeGameForFirestore(fullGame);
+    expect(serialized.sentiment).toBe('love');
+    expect(serialized.starRating).toBe(5);
+    expect(serialized.scoreRating).toBe(10);
+    expect(Object.values(serialized).includes(undefined)).toBe(false);
+
+    const roundTrip = deserializeGameFromFirestore('multi-rate-1', serialized, 0);
+    expect(roundTrip?.sentiment).toBe('love');
+    expect(roundTrip?.starRating).toBe(5);
+    expect(roundTrip?.scoreRating).toBe(10);
+
+    // Changing ratingSystem or layoutMode triggers a Firestore userDoc diff write
+    const basePrefs = serializeComparableUserDoc({
+      seeded: true,
+      preferences: { pausedColumnCollapsed: false, layoutMode: 'hybrid', ratingSystem: 'reactions' },
+    });
+    const diffPlan = computeFirestoreSyncBatch({
+      remoteGamesSerialized: new Map(),
+      nextGames: [],
+      explicitDeletedIds: new Set(),
+      remotePrefsSerialized: basePrefs,
+      nextState: sanitized,
+    });
+    expect(diffPlan.userDoc).not.toBeNull();
+    expect((diffPlan.userDoc?.data.preferences as Record<string, unknown>).layoutMode).toBe('covers');
+    expect((diffPlan.userDoc?.data.preferences as Record<string, unknown>).ratingSystem).toBe('ten_point');
+    expect((diffPlan.userDoc?.data.preferences as Record<string, unknown>).uiZoomPercent).toBe(120);
+  });
+
+  it('filters visible categories, clamps UI zoom steps, and evaluates numeric rating filters', () => {
+    const counts = {
+      now_playing: 2,
+      in_queue: 0,
+      upcoming: 1,
+      completed: 0,
+      paused_dropped: 3,
+    };
+
+    expect(
+      getVisibleCategoryStatuses({
+        hiddenCategories: ['paused_dropped'],
+        autoHideEmptyCategories: true,
+        countsByStatus: counts,
+      })
+    ).toEqual(['now_playing', 'upcoming']);
+
+    // During drag, non-hidden empty categories remain valid drop targets
+    expect(
+      getVisibleCategoryStatuses({
+        hiddenCategories: ['paused_dropped'],
+        autoHideEmptyCategories: true,
+        countsByStatus: counts,
+        isDragging: true,
+      })
+    ).toEqual(['now_playing', 'in_queue', 'upcoming', 'completed']);
+
+    expect(clampUiZoomPercent(50)).toBe(70);
+    expect(clampUiZoomPercent(190)).toBe(150);
+    expect(clampUiZoomPercent(114)).toBe(110);
+    expect(stepUiZoomPercent(DEFAULT_UI_ZOOM, 1)).toBe(110);
+    expect(stepUiZoomPercent(70, -1)).toBe(70);
+    expect(stepUiZoomPercent(150, 1)).toBe(150);
+
+    const game = {
+      id: 'g-filter',
+      title: 'Test Game',
+      status: 'completed',
+      order: 0,
+      platforms: ['pc'],
+      coverUrl: null,
+      customCoverUrl: null,
+      firstReleaseTimestamp: null,
+      releaseDateHuman: null,
+      sentiment: 'love',
+      starRating: 4,
+      scoreRating: 8,
+      notes: '',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    } as GameItem;
+
+    expect(matchesNumericRatingFilter(game, 'stars', '4plus')).toBe(true);
+    expect(matchesNumericRatingFilter(game, 'stars', '5')).toBe(false);
+    expect(matchesNumericRatingFilter(game, 'ten_point', '8plus')).toBe(true);
+    expect(matchesNumericRatingFilter(game, 'ten_point', '9plus')).toBe(false);
+    expect(matchesNumericRatingFilter(game, 'ten_point', 'unrated')).toBe(false);
   });
 });

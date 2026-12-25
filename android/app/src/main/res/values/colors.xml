@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#160B29</color>
+    <color name="colorPrimaryDark">#120922</color>
+    <color name="colorAccent">#00F0FF</color>
+    <color name="vaultplay_status_bg">#160B29</color>
+    <color name="vaultplay_window_bg">#120922</color>
+    <color name="vaultplay_nav_bg">#090612</color>
+</resources>

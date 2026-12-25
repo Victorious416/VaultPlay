@@ -1,14 +1,47 @@
+import {
+  collection,
+  doc,
+  onSnapshot,
+  type Firestore,
+} from 'firebase/firestore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  GAME_STATUSES,
+  normalizeColumnOrders,
+  sanitizeLibraryPayload,
+  sanitizeScoreRating,
+  sanitizeStarRating,
+  sanitizeUiZoomPercent,
+} from '../../shared/librarySanitizer';
+import { createSeedGames } from '../../shared/seedData';
+import {
   type CategorySortMode,
   type GameItem,
   type GameStatus,
+  type LayoutMode,
   type LibraryState,
   type PlatformKey,
+  type RatingSystem,
   type Sentiment,
+  type UserPreferences,
 } from '../../shared/types';
-import { apiClient } from '../api/client';
+import {
+  API_BASE_URL_CHANGED_EVENT,
+  apiClient,
+  getStoredApiBaseUrl,
+  isNativeCapacitorApp,
+  resolveApiUrl,
+} from '../api/client';
+import { db, isFirebaseConfigured } from '../lib/firebase';
+import {
+  commitFirestoreSyncBatch,
+  computeFirestoreSyncBatch,
+  deserializeGameFromFirestore,
+  deserializeUserDocFromFirestore,
+  mergeGamesIntoFirestoreLibrary,
+  replaceFirestoreLibrary,
+  serializeComparableUserDoc,
+  serializeGameForFirestore,
+} from '../lib/firestoreLibrary';
 
 const MONTH_INDEX: Record<string, number> = {
   jan: 0,
@@ -35,7 +68,9 @@ function getSortableReleaseTimestamp(game: GameItem): number | null {
     const yearMatch = trimmed.match(/\b(19|20)\d{2}\b/);
     if (yearMatch) {
       const year = Number(yearMatch[0]);
-      const monthMatch = trimmed.toLowerCase().match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/);
+      const monthMatch = trimmed
+        .toLowerCase()
+        .match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/);
       const month = monthMatch ? MONTH_INDEX[monthMatch[1]] ?? 0 : 0;
       return Date.UTC(year, month, 1);
     }
@@ -81,8 +116,10 @@ export function sortGamesForCategory(
 }
 
 const LOCAL_STORAGE_KEY = 'game_tracker_library_v1';
+const CLOUD_MIGRATED_KEY_PREFIX = 'vaultplay_cloud_migrated_';
 
 export const SAVE_DEBOUNCE_MS = 400;
+const CLOUD_SAVE_DEBOUNCE_MS = 250;
 
 const DEFAULT_LIBRARY_STATE: LibraryState = {
   version: 1,
@@ -94,17 +131,12 @@ const DEFAULT_LIBRARY_STATE: LibraryState = {
   updatedAt: new Date().toISOString(),
 };
 
+function getCacheKey(userUid: string | null): string {
+  return userUid ? `${LOCAL_STORAGE_KEY}_${userUid}` : LOCAL_STORAGE_KEY;
+}
+
 function normalizeOrders(games: GameItem[]): GameItem[] {
-  const normalized: GameItem[] = [];
-  for (const status of GAME_STATUSES) {
-    const bucket = games
-      .filter((g) => g.status === status.key)
-      .sort((a, b) => a.order - b.order);
-    bucket.forEach((game, index) => {
-      normalized.push({ ...game, order: index });
-    });
-  }
-  return normalized;
+  return normalizeColumnOrders(games);
 }
 
 /**
@@ -152,9 +184,63 @@ export function moveOrReorderGames(
   return normalizeOrders([...otherGames, ...reindexedTarget]);
 }
 
-function readLocalStorageState(): LibraryState | null {
+/**
+ * Pure helper to swap a game one position up or down inside its current status lane.
+ * Gracefully no-ops at the top or bottom boundary and reports when an auto-sorted
+ * lane switches back to manual order.
+ */
+export function moveGameStepInCategory(
+  games: GameItem[],
+  gameId: string,
+  direction: 'up' | 'down',
+  categorySorts?: Partial<Record<GameStatus, CategorySortMode>>
+): {
+  games: GameItem[];
+  status: GameStatus | null;
+  switchedToManual: boolean;
+  changed: boolean;
+} {
+  const target = games.find((g) => g.id === gameId);
+  if (!target) {
+    return { games, status: null, switchedToManual: false, changed: false };
+  }
+
+  const activeSort = categorySorts?.[target.status] ?? 'manual';
+  const laneGames = sortGamesForCategory(
+    games.filter((g) => g.status === target.status),
+    activeSort
+  );
+  const idx = laneGames.findIndex((g) => g.id === gameId);
+  const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+
+  if (idx === -1 || swapIdx < 0 || swapIdx >= laneGames.length) {
+    return { games, status: target.status, switchedToManual: false, changed: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextLane = [...laneGames];
+  const movedGame = { ...nextLane[idx], updatedAt: nowIso };
+  nextLane[idx] = nextLane[swapIdx];
+  nextLane[swapIdx] = movedGame;
+
+  const reindexedLane = nextLane.map((game, index) => ({
+    ...game,
+    order: index,
+  }));
+  const otherGames = games.filter((g) => g.status !== target.status);
+
+  return {
+    games: normalizeOrders([...otherGames, ...reindexedLane]),
+    status: target.status,
+    switchedToManual: activeSort !== 'manual',
+    changed: true,
+  };
+}
+
+function readLocalStorageState(key = LOCAL_STORAGE_KEY): LibraryState | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as LibraryState;
     if (!parsed || !Array.isArray(parsed.games)) return null;
@@ -164,12 +250,71 @@ function readLocalStorageState(): LibraryState | null {
   }
 }
 
-function writeLocalStorageState(state: LibraryState): void {
+function writeLocalStorageState(state: LibraryState, key = LOCAL_STORAGE_KEY): void {
+  if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+    window.localStorage.setItem(key, JSON.stringify(state));
   } catch {
     // ignore storage quota errors
   }
+}
+
+function markMigrationPromptDismissed(userUid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`${CLOUD_MIGRATED_KEY_PREFIX}${userUid}`, '1');
+  } catch {
+    // ignore
+  }
+}
+
+function isMigrationPromptDismissed(userUid: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(`${CLOUD_MIGRATED_KEY_PREFIX}${userUid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+async function discoverLocalLibrarySource(): Promise<{
+  source: 'server' | 'localStorage';
+  payload: LibraryState;
+} | null> {
+  // Prefer local Express server (`GET /api/library`) when reachable
+  if (!isNativeCapacitorApp() || Boolean(getStoredApiBaseUrl())) {
+    try {
+      const serverState = await apiClient.getLibrary();
+      if (serverState.games.length > 0) {
+        return {
+          source: 'server',
+          payload: sanitizeLibraryPayload(serverState),
+        };
+      }
+    } catch {
+      // Server offline/unreachable; fall back to legacy browser cache
+    }
+  }
+
+  const legacyLocal = readLocalStorageState(LOCAL_STORAGE_KEY);
+  if (legacyLocal && legacyLocal.games.length > 0) {
+    try {
+      return {
+        source: 'localStorage',
+        payload: sanitizeLibraryPayload(legacyLocal),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export interface LocalMigrationCandidate {
+  count: number;
+  source: 'server' | 'localStorage';
+  payload: LibraryState;
 }
 
 export interface AddGameInput {
@@ -188,17 +333,61 @@ export interface AddGameInput {
   notes?: string;
 }
 
-export function useLibrary(enabled = true) {
+export function useLibrary(enabled = true, userUid: string | null = null) {
+  const cloudMode = Boolean(isFirebaseConfigured && db && userUid);
+  const cacheKey = getCacheKey(cloudMode ? userUid : null);
+
   const [library, setLibrary] = useState<LibraryState>(() => {
-    return readLocalStorageState() ?? DEFAULT_LIBRARY_STATE;
+    return readLocalStorageState(cacheKey) ?? DEFAULT_LIBRARY_STATE;
   });
   const [loading, setLoading] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [backendUrlVersion, setBackendUrlVersion] = useState(0);
+  const [localMigrationCandidate, setLocalMigrationCandidate] =
+    useState<LocalMigrationCandidate | null>(null);
 
+  useEffect(() => {
+    const handleBackendUrlChange = () => {
+      setBackendUrlVersion((v) => v + 1);
+    };
+    window.addEventListener(API_BASE_URL_CHANGED_EVENT, handleBackendUrlChange);
+    return () => {
+      window.removeEventListener(API_BASE_URL_CHANGED_EVENT, handleBackendUrlChange);
+    };
+  }, []);
+
+  // Legacy HTTP mode refs
   const pendingSaveRef = useRef<LibraryState | null>(null);
   const isSavingRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasMigratedRef = useRef(false);
+
+  // Cloud Firestore mode refs
+  const remoteGamesMapRef = useRef<Map<string, GameItem>>(new Map());
+  const remoteGamesSerializedRef = useRef<Map<string, string>>(new Map());
+  const remoteUserMetaRef = useRef<{
+    seeded: boolean;
+    preferences: UserPreferences;
+    updatedAt: string;
+  }>({
+    seeded: false,
+    preferences: { pausedColumnCollapsed: false },
+    updatedAt: DEFAULT_LIBRARY_STATE.updatedAt,
+  });
+  const remotePrefsSerializedRef = useRef<string | null>(null);
+  const dirtyLocalGamesRef = useRef<Map<string, GameItem>>(new Map());
+  const pendingDeletedIdsRef = useRef<Set<string>>(new Set());
+  const prefsDirtyRef = useRef(false);
+  const localPrefsRef = useRef<Pick<LibraryState, 'seeded' | 'preferences'>>({
+    seeded: false,
+    preferences: { pausedColumnCollapsed: false },
+  });
+  const cloudFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cloudSavingRef = useRef(false);
+  const cloudDirtyPendingRef = useRef(false);
+  const hasCheckedMigrationRef = useRef(false);
+  const latestLibraryRef = useRef<LibraryState>(library);
+  latestLibraryRef.current = library;
 
   const cancelPendingSave = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -206,9 +395,92 @@ export function useLibrary(enabled = true) {
       debounceTimerRef.current = null;
     }
     pendingSaveRef.current = null;
+
+    if (cloudFlushTimerRef.current !== null) {
+      clearTimeout(cloudFlushTimerRef.current);
+      cloudFlushTimerRef.current = null;
+    }
   }, []);
 
+  const flushCloudQueue = useCallback(async () => {
+    if (!cloudMode || !db || !userUid) return;
+    if (cloudSavingRef.current) {
+      cloudDirtyPendingRef.current = true;
+      return;
+    }
+
+    cloudSavingRef.current = true;
+    const firestore: Firestore = db;
+    const uid = userUid;
+
+    try {
+      do {
+        cloudDirtyPendingRef.current = false;
+
+        const snapshotState = latestLibraryRef.current;
+        const plan = computeFirestoreSyncBatch({
+          remoteGamesSerialized: remoteGamesSerializedRef.current,
+          nextGames: snapshotState.games,
+          explicitDeletedIds: pendingDeletedIdsRef.current,
+          remotePrefsSerialized: remotePrefsSerializedRef.current,
+          nextState: snapshotState,
+        });
+
+        if (plan.upserts.length === 0 && plan.deletes.length === 0 && !plan.userDoc) {
+          break;
+        }
+
+        const flushedGameSerialized = new Map<string, string>();
+        for (const item of plan.upserts) {
+          flushedGameSerialized.set(item.id, item.serialized);
+        }
+        const flushedDeletes = [...plan.deletes];
+        const flushedUserDoc = plan.userDoc;
+
+        try {
+          await commitFirestoreSyncBatch(firestore, uid, plan);
+
+          for (const [id, serialized] of flushedGameSerialized.entries()) {
+            remoteGamesSerializedRef.current.set(id, serialized);
+            const dirtyGame = dirtyLocalGamesRef.current.get(id);
+            if (dirtyGame && JSON.stringify(serializeGameForFirestore(dirtyGame)) === serialized) {
+              dirtyLocalGamesRef.current.delete(id);
+            }
+          }
+          for (const delId of flushedDeletes) {
+            remoteGamesSerializedRef.current.delete(delId);
+            remoteGamesMapRef.current.delete(delId);
+            pendingDeletedIdsRef.current.delete(delId);
+          }
+          if (flushedUserDoc) {
+            remotePrefsSerializedRef.current = flushedUserDoc.serialized;
+            if (
+              serializeComparableUserDoc(localPrefsRef.current) === flushedUserDoc.serialized
+            ) {
+              prefsDirtyRef.current = false;
+            }
+          }
+          setSyncError(null);
+        } catch (err) {
+          setSyncError(
+            err instanceof Error
+              ? `Cloud sync error: ${err.message}`
+              : 'Offline — changes cached locally and will sync when back online.'
+          );
+          break;
+        }
+      } while (cloudDirtyPendingRef.current);
+    } finally {
+      cloudSavingRef.current = false;
+    }
+  }, [cloudMode, userUid]);
+
   const flushSaveQueue = useCallback(async () => {
+    if (cloudMode) {
+      await flushCloudQueue();
+      return;
+    }
+
     if (isSavingRef.current) return;
     isSavingRef.current = true;
     try {
@@ -218,7 +490,7 @@ export function useLibrary(enabled = true) {
         try {
           const saved = await apiClient.saveLibrary(nextToSave);
           if (pendingSaveRef.current === null) {
-            writeLocalStorageState(saved);
+            writeLocalStorageState(saved, LOCAL_STORAGE_KEY);
           }
           setSyncError(null);
         } catch (err) {
@@ -228,7 +500,7 @@ export function useLibrary(enabled = true) {
     } finally {
       isSavingRef.current = false;
     }
-  }, []);
+  }, [cloudMode, flushCloudQueue]);
 
   const persistState = useCallback(
     (updater: (prev: LibraryState) => LibraryState) => {
@@ -239,42 +511,91 @@ export function useLibrary(enabled = true) {
           games: normalizeOrders(next.games),
           updatedAt: new Date().toISOString(),
         };
-        writeLocalStorageState(normalized);
-        pendingSaveRef.current = normalized;
-        if (debounceTimerRef.current !== null) {
-          clearTimeout(debounceTimerRef.current);
+        latestLibraryRef.current = normalized;
+        writeLocalStorageState(normalized, cacheKey);
+
+        if (cloudMode) {
+          const prevIds = new Set(prev.games.map((g) => g.id));
+          const nextIds = new Set(normalized.games.map((g) => g.id));
+
+          for (const id of prevIds) {
+            if (!nextIds.has(id)) {
+              pendingDeletedIdsRef.current.add(id);
+              dirtyLocalGamesRef.current.delete(id);
+            }
+          }
+
+          const prevSerialized = new Map<string, string>();
+          for (const g of prev.games) {
+            prevSerialized.set(g.id, JSON.stringify(serializeGameForFirestore(g)));
+          }
+          for (const g of normalized.games) {
+            pendingDeletedIdsRef.current.delete(g.id);
+            const nextSer = JSON.stringify(serializeGameForFirestore(g));
+            if (prevSerialized.get(g.id) !== nextSer || remoteGamesSerializedRef.current.get(g.id) !== nextSer) {
+              dirtyLocalGamesRef.current.set(g.id, g);
+            }
+          }
+
+          localPrefsRef.current = {
+            seeded: normalized.seeded,
+            preferences: normalized.preferences,
+          };
+          if (
+            serializeComparableUserDoc(localPrefsRef.current) !==
+            remotePrefsSerializedRef.current
+          ) {
+            prefsDirtyRef.current = true;
+          }
+
+          if (cloudFlushTimerRef.current !== null) {
+            clearTimeout(cloudFlushTimerRef.current);
+          }
+          cloudFlushTimerRef.current = setTimeout(() => {
+            cloudFlushTimerRef.current = null;
+            void flushCloudQueue();
+          }, CLOUD_SAVE_DEBOUNCE_MS);
+        } else {
+          pendingSaveRef.current = normalized;
+          if (debounceTimerRef.current !== null) {
+            clearTimeout(debounceTimerRef.current);
+          }
+          debounceTimerRef.current = setTimeout(() => {
+            debounceTimerRef.current = null;
+            void flushSaveQueue();
+          }, SAVE_DEBOUNCE_MS);
         }
-        debounceTimerRef.current = setTimeout(() => {
-          debounceTimerRef.current = null;
-          void flushSaveQueue();
-        }, SAVE_DEBOUNCE_MS);
+
         return normalized;
       });
     },
-    [flushSaveQueue]
+    [cacheKey, cloudMode, flushCloudQueue, flushSaveQueue]
   );
 
+  // Flush legacy local HTTP saves on tab close
   useEffect(() => {
     const flushOnUnload = () => {
-      if (!pendingSaveRef.current) return;
+      if (cloudMode || !pendingSaveRef.current) return;
+      if (isNativeCapacitorApp() && !getStoredApiBaseUrl()) return;
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
       const payload = JSON.stringify(pendingSaveRef.current);
       pendingSaveRef.current = null;
+      const targetUrl = resolveApiUrl('/api/library');
 
       let queued = false;
       if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
         try {
           const blob = new Blob([payload], { type: 'application/json' });
-          queued = navigator.sendBeacon('/api/library', blob);
+          queued = navigator.sendBeacon(targetUrl, blob);
         } catch {
           queued = false;
         }
       }
       if (!queued && typeof fetch === 'function') {
-        void fetch('/api/library', {
+        void fetch(targetUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
@@ -292,15 +613,185 @@ export function useLibrary(enabled = true) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      if (cloudFlushTimerRef.current !== null) {
+        clearTimeout(cloudFlushTimerRef.current);
+        cloudFlushTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [cloudMode]);
 
+  // Cloud Firestore real-time subscription (`users/{uid}` + `users/{uid}/games`)
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || !cloudMode || !db || !userUid) {
+      return;
+    }
+
+    let active = true;
+    const firestore: Firestore = db;
+    const uid = userUid;
+    const userCacheKey = getCacheKey(uid);
+
+    // Reset per-account sync tracking state
+    remoteGamesMapRef.current = new Map();
+    remoteGamesSerializedRef.current = new Map();
+    dirtyLocalGamesRef.current = new Map();
+    pendingDeletedIdsRef.current = new Set();
+    prefsDirtyRef.current = false;
+    remotePrefsSerializedRef.current = null;
+    hasCheckedMigrationRef.current = false;
+    setLocalMigrationCandidate(null);
+    setSyncError(null);
+
+    const cached = readLocalStorageState(userCacheKey);
+    if (cached) {
+      setLibrary(cached);
+      latestLibraryRef.current = cached;
+    } else {
+      setLibrary(DEFAULT_LIBRARY_STATE);
+      latestLibraryRef.current = DEFAULT_LIBRARY_STATE;
+    }
+    setLoading(true);
+
+    let userDocReady = false;
+    let gamesColReady = false;
+
+    const applyMergedRemoteState = () => {
+      if (!active) return;
+
+      const mergedMap = new Map<string, GameItem>();
+      for (const [id, game] of remoteGamesMapRef.current.entries()) {
+        if (!pendingDeletedIdsRef.current.has(id)) {
+          mergedMap.set(id, game);
+        }
+      }
+      for (const [id, dirtyGame] of dirtyLocalGamesRef.current.entries()) {
+        mergedMap.set(id, dirtyGame);
+      }
+
+      const prefsSource = prefsDirtyRef.current
+        ? localPrefsRef.current
+        : {
+            seeded: remoteUserMetaRef.current.seeded,
+            preferences: remoteUserMetaRef.current.preferences,
+          };
+
+      const nextState: LibraryState = {
+        version: 1,
+        seeded: prefsSource.seeded,
+        games: normalizeOrders(Array.from(mergedMap.values())),
+        preferences: prefsSource.preferences,
+        updatedAt: remoteUserMetaRef.current.updatedAt,
+      };
+
+      latestLibraryRef.current = nextState;
+      setLibrary(nextState);
+      writeLocalStorageState(nextState, userCacheKey);
+
+      if (userDocReady && gamesColReady) {
+        setLoading(false);
+
+        if (
+          remoteGamesMapRef.current.size === 0 &&
+          !hasCheckedMigrationRef.current &&
+          !isMigrationPromptDismissed(uid)
+        ) {
+          hasCheckedMigrationRef.current = true;
+          void discoverLocalLibrarySource().then((candidate) => {
+            if (!active || !candidate || remoteGamesMapRef.current.size > 0) return;
+            setLocalMigrationCandidate({
+              count: candidate.payload.games.length,
+              source: candidate.source,
+              payload: candidate.payload,
+            });
+          });
+        } else if (remoteGamesMapRef.current.size > 0) {
+          setLocalMigrationCandidate(null);
+        }
+      }
+    };
+
+    const userDocRef = doc(firestore, 'users', uid);
+    const gamesColRef = collection(firestore, 'users', uid, 'games');
+
+    const unsubUser = onSnapshot(
+      userDocRef,
+      (snap) => {
+        if (!active) return;
+        const raw = snap.exists() ? (snap.data() as Record<string, unknown>) : undefined;
+        const meta = deserializeUserDocFromFirestore(raw);
+        remoteUserMetaRef.current = meta;
+        const comparable = serializeComparableUserDoc(meta);
+        remotePrefsSerializedRef.current = snap.exists() ? comparable : null;
+        if (prefsDirtyRef.current && serializeComparableUserDoc(localPrefsRef.current) === comparable) {
+          prefsDirtyRef.current = false;
+        }
+        userDocReady = true;
+        applyMergedRemoteState();
+        setSyncError(null);
+      },
+      (err) => {
+        if (!active) return;
+        userDocReady = true;
+        setLoading(false);
+        setSyncError(`Cloud sync error: ${err.message}`);
+      }
+    );
+
+    const unsubGames = onSnapshot(
+      gamesColRef,
+      (snap) => {
+        if (!active) return;
+        const nextMap = new Map<string, GameItem>();
+        const nextSerialized = new Map<string, string>();
+
+        snap.docs.forEach((docSnap, idx) => {
+          const raw = docSnap.data() as Record<string, unknown>;
+          const game = deserializeGameFromFirestore(docSnap.id, raw, idx);
+          if (!game) return;
+          nextMap.set(game.id, game);
+          const ser = JSON.stringify(serializeGameForFirestore(game));
+          nextSerialized.set(game.id, ser);
+
+          const dirty = dirtyLocalGamesRef.current.get(game.id);
+          if (dirty && JSON.stringify(serializeGameForFirestore(dirty)) === ser) {
+            dirtyLocalGamesRef.current.delete(game.id);
+          }
+        });
+
+        for (const delId of Array.from(pendingDeletedIdsRef.current)) {
+          if (!nextMap.has(delId)) {
+            pendingDeletedIdsRef.current.delete(delId);
+          }
+        }
+
+        remoteGamesMapRef.current = nextMap;
+        remoteGamesSerializedRef.current = nextSerialized;
+        gamesColReady = true;
+        applyMergedRemoteState();
+        setSyncError(null);
+      },
+      (err) => {
+        if (!active) return;
+        gamesColReady = true;
+        setLoading(false);
+        setSyncError(`Cloud sync error: ${err.message}`);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubUser();
+      unsubGames();
+    };
+  }, [enabled, cloudMode, userUid]);
+
+  // Legacy HTTP local JSON backend mode (used only when Firebase env vars are not configured)
+  useEffect(() => {
+    if (!enabled || cloudMode) {
       return;
     }
     let active = true;
-    const cachedLocal = readLocalStorageState();
+    const cachedLocal = readLocalStorageState(LOCAL_STORAGE_KEY);
 
     apiClient
       .getLibrary()
@@ -319,7 +810,7 @@ export function useLibrary(enabled = true) {
             const migrated = await apiClient.saveLibrary(cachedLocal);
             if (!active || pendingSaveRef.current !== null) return;
             setLibrary(migrated);
-            writeLocalStorageState(migrated);
+            writeLocalStorageState(migrated, LOCAL_STORAGE_KEY);
             setSyncError(null);
           } catch (err) {
             if (!active) return;
@@ -333,15 +824,23 @@ export function useLibrary(enabled = true) {
         }
 
         setLibrary(serverState);
-        writeLocalStorageState(serverState);
+        writeLocalStorageState(serverState, LOCAL_STORAGE_KEY);
         setSyncError(null);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!active) return;
         if (cachedLocal) {
           setLibrary(cachedLocal);
         }
-        setSyncError('Backend unreachable — using local browser storage.');
+        if (isNativeCapacitorApp() && !getStoredApiBaseUrl()) {
+          setSyncError(
+            err instanceof Error
+              ? err.message
+              : 'No Backend Server URL configured — open Settings to connect to your PC.'
+          );
+        } else {
+          setSyncError('Backend unreachable — using local browser storage.');
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -350,7 +849,7 @@ export function useLibrary(enabled = true) {
     return () => {
       active = false;
     };
-  }, [enabled]);
+  }, [enabled, cloudMode, backendUrlVersion]);
 
   const addGame = useCallback(
     (input: AddGameInput): GameItem => {
@@ -469,12 +968,82 @@ export function useLibrary(enabled = true) {
     [persistState]
   );
 
+  const setStarRating = useCallback(
+    (gameId: string, stars: number | null) => {
+      const nowIso = new Date().toISOString();
+      const sanitized = stars === null ? undefined : sanitizeStarRating(stars);
+      persistState((prev) => ({
+        ...prev,
+        games: prev.games.map((g) => {
+          if (g.id !== gameId) return g;
+          const nextStars =
+            sanitized === undefined || g.starRating === sanitized ? undefined : sanitized;
+          return {
+            ...g,
+            starRating: nextStars,
+            updatedAt: nowIso,
+          };
+        }),
+      }));
+    },
+    [persistState]
+  );
+
+  const setScoreRating = useCallback(
+    (gameId: string, score: number | null) => {
+      const nowIso = new Date().toISOString();
+      const sanitized = score === null ? undefined : sanitizeScoreRating(score);
+      persistState((prev) => ({
+        ...prev,
+        games: prev.games.map((g) => {
+          if (g.id !== gameId) return g;
+          const nextScore =
+            sanitized === undefined || g.scoreRating === sanitized ? undefined : sanitized;
+          return {
+            ...g,
+            scoreRating: nextScore,
+            updatedAt: nowIso,
+          };
+        }),
+      }));
+    },
+    [persistState]
+  );
+
   const moveGameToStatus = useCallback(
     (gameId: string, targetStatus: GameStatus) => {
       persistState((prev) => ({
         ...prev,
         games: moveOrReorderGames(prev.games, gameId, targetStatus),
       }));
+    },
+    [persistState]
+  );
+
+  const moveGameStep = useCallback(
+    (gameId: string, direction: 'up' | 'down') => {
+      persistState((prev) => {
+        const res = moveGameStepInCategory(
+          prev.games,
+          gameId,
+          direction,
+          prev.preferences.categorySorts
+        );
+        if (!res.changed || !res.status) return prev;
+        return {
+          ...prev,
+          games: res.games,
+          preferences: res.switchedToManual
+            ? {
+                ...prev.preferences,
+                categorySorts: {
+                  ...prev.preferences.categorySorts,
+                  [res.status]: 'manual' as CategorySortMode,
+                },
+              }
+            : prev.preferences,
+        };
+      });
     },
     [persistState]
   );
@@ -600,12 +1169,136 @@ export function useLibrary(enabled = true) {
     [persistState]
   );
 
+  const setLayoutMode = useCallback(
+    (layoutMode: LayoutMode) => {
+      persistState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          layoutMode,
+        },
+      }));
+    },
+    [persistState]
+  );
+
+  const setRatingSystem = useCallback(
+    (ratingSystem: RatingSystem) => {
+      persistState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          ratingSystem,
+        },
+      }));
+    },
+    [persistState]
+  );
+
+  const toggleCategoryVisibility = useCallback(
+    (status: GameStatus) => {
+      persistState((prev) => {
+        const current = new Set<GameStatus>(prev.preferences.hiddenCategories ?? []);
+        if (current.has(status)) {
+          current.delete(status);
+        } else {
+          current.add(status);
+        }
+        return {
+          ...prev,
+          preferences: {
+            ...prev.preferences,
+            hiddenCategories: Array.from(current),
+          },
+        };
+      });
+    },
+    [persistState]
+  );
+
+  const setAutoHideEmptyCategories = useCallback(
+    (autoHideEmptyCategories: boolean) => {
+      persistState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          autoHideEmptyCategories,
+        },
+      }));
+    },
+    [persistState]
+  );
+
+  const setShowRecommendations = useCallback(
+    (showRecommendations: boolean) => {
+      persistState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          showRecommendations,
+        },
+      }));
+    },
+    [persistState]
+  );
+
+  const setRightPanelOpen = useCallback(
+    (rightPanelOpen: boolean) => {
+      persistState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          rightPanelOpen,
+        },
+      }));
+    },
+    [persistState]
+  );
+
+  const toggleRightPanelOpen = useCallback(() => {
+    persistState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        rightPanelOpen: prev.preferences.rightPanelOpen === false,
+      },
+    }));
+  }, [persistState]);
+
+  const setUiZoomPercent = useCallback(
+    (percent: number) => {
+      const sanitized = sanitizeUiZoomPercent(percent);
+      persistState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          uiZoomPercent: sanitized,
+        },
+      }));
+    },
+    [persistState]
+  );
+
   const clearSampleData = useCallback(async () => {
     cancelPendingSave();
+    if (cloudMode) {
+      persistState((prev) => ({
+        ...prev,
+        seeded: true,
+        games: prev.games.filter((g) => !g.isSample),
+      }));
+      if (cloudFlushTimerRef.current !== null) {
+        clearTimeout(cloudFlushTimerRef.current);
+        cloudFlushTimerRef.current = null;
+      }
+      await flushCloudQueue();
+      return;
+    }
+
     try {
       const updated = await apiClient.clearSampleData();
       setLibrary(updated);
-      writeLocalStorageState(updated);
+      writeLocalStorageState(updated, LOCAL_STORAGE_KEY);
       setSyncError(null);
     } catch {
       persistState((prev) => ({
@@ -613,24 +1306,169 @@ export function useLibrary(enabled = true) {
         games: prev.games.filter((g) => !g.isSample),
       }));
     }
-  }, [cancelPendingSave, persistState]);
+  }, [cancelPendingSave, cloudMode, flushCloudQueue, persistState]);
 
   const restoreSampleData = useCallback(async () => {
     cancelPendingSave();
+    if (cloudMode) {
+      const current = latestLibraryRef.current;
+      const existingIds = new Set(current.games.map((g) => g.id));
+      const seedsToAdd = createSeedGames().filter((s) => !existingIds.has(s.id));
+      if (seedsToAdd.length === 0) return;
+
+      const merged = [...current.games];
+      for (const seed of seedsToAdd) {
+        const maxOrder = merged
+          .filter((g) => g.status === seed.status)
+          .reduce((max, g) => Math.max(max, g.order), -1);
+        merged.push({ ...seed, order: maxOrder + 1 });
+      }
+
+      persistState((prev) => ({
+        ...prev,
+        seeded: true,
+        games: merged,
+      }));
+      if (cloudFlushTimerRef.current !== null) {
+        clearTimeout(cloudFlushTimerRef.current);
+        cloudFlushTimerRef.current = null;
+      }
+      await flushCloudQueue();
+      return;
+    }
+
     const updated = await apiClient.restoreSampleData();
     setLibrary(updated);
-    writeLocalStorageState(updated);
+    writeLocalStorageState(updated, LOCAL_STORAGE_KEY);
     setSyncError(null);
-  }, [cancelPendingSave]);
+  }, [cancelPendingSave, cloudMode, flushCloudQueue, persistState]);
 
-  const importLibraryJson = useCallback(async (payload: unknown) => {
-    cancelPendingSave();
-    const updated = await apiClient.saveLibrary(payload);
-    setLibrary(updated);
-    writeLocalStorageState(updated);
+  const importLibraryJson = useCallback(
+    async (payload: unknown) => {
+      cancelPendingSave();
+      if (cloudMode && db && userUid) {
+        const sanitized = sanitizeLibraryPayload(payload);
+        dirtyLocalGamesRef.current.clear();
+        pendingDeletedIdsRef.current.clear();
+        prefsDirtyRef.current = false;
+
+        setLibrary(sanitized);
+        latestLibraryRef.current = sanitized;
+        writeLocalStorageState(sanitized, cacheKey);
+
+        await replaceFirestoreLibrary(
+          db,
+          userUid,
+          sanitized,
+          remoteGamesSerializedRef.current.keys()
+        );
+
+        const nextRemoteMap = new Map<string, GameItem>();
+        const nextRemoteSer = new Map<string, string>();
+        for (const game of sanitized.games) {
+          nextRemoteMap.set(game.id, game);
+          nextRemoteSer.set(game.id, JSON.stringify(serializeGameForFirestore(game)));
+        }
+        remoteGamesMapRef.current = nextRemoteMap;
+        remoteGamesSerializedRef.current = nextRemoteSer;
+        remotePrefsSerializedRef.current = serializeComparableUserDoc(sanitized);
+        markMigrationPromptDismissed(userUid);
+        setLocalMigrationCandidate(null);
+        setSyncError(null);
+        return sanitized;
+      }
+
+      const updated = await apiClient.saveLibrary(payload);
+      setLibrary(updated);
+      writeLocalStorageState(updated, LOCAL_STORAGE_KEY);
+      setSyncError(null);
+      return updated;
+    },
+    [cacheKey, cancelPendingSave, cloudMode, userUid]
+  );
+
+  const importLocalLibraryToCloud = useCallback(async (): Promise<{
+    importedCount: number;
+    source: 'server' | 'localStorage';
+  }> => {
+    if (!cloudMode || !db || !userUid) {
+      throw new Error('Sign in with Firebase to import a local library to Cloud Sync.');
+    }
+
+    const candidate =
+      localMigrationCandidate ?? (await discoverLocalLibrarySource());
+
+    if (!candidate || candidate.payload.games.length === 0) {
+      throw new Error(
+        'No local library found. Make sure your PC VaultPlay server is running, or use "Import JSON" to pick vaultplay-library.json.'
+      );
+    }
+
+    const current = latestLibraryRef.current;
+    const existingIds = new Set(current.games.map((g) => g.id));
+    const existingIgdbIds = new Set(
+      current.games
+        .map((g) => g.igdbId)
+        .filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+    );
+
+    const gamesToAdd: GameItem[] = [];
+    const mergedGames = [...current.games];
+    for (const incoming of candidate.payload.games) {
+      if (existingIds.has(incoming.id)) continue;
+      if (typeof incoming.igdbId === 'number' && existingIgdbIds.has(incoming.igdbId)) {
+        continue;
+      }
+      const maxOrder = mergedGames
+        .filter((g) => g.status === incoming.status)
+        .reduce((max, g) => Math.max(max, g.order), -1);
+      const normalizedIncoming = { ...incoming, order: maxOrder + 1 };
+      mergedGames.push(normalizedIncoming);
+      gamesToAdd.push(normalizedIncoming);
+      existingIds.add(normalizedIncoming.id);
+      if (typeof normalizedIncoming.igdbId === 'number') {
+        existingIgdbIds.add(normalizedIncoming.igdbId);
+      }
+    }
+
+    const nextState: LibraryState = {
+      ...current,
+      seeded: current.seeded || candidate.payload.seeded,
+      games: normalizeOrders(mergedGames),
+      preferences:
+        current.games.length === 0
+          ? candidate.payload.preferences
+          : current.preferences,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const includeUserDoc = current.games.length === 0;
+    await mergeGamesIntoFirestoreLibrary(
+      db,
+      userUid,
+      gamesToAdd,
+      includeUserDoc ? nextState : undefined
+    );
+
+    setLibrary(nextState);
+    latestLibraryRef.current = nextState;
+    writeLocalStorageState(nextState, cacheKey);
+    markMigrationPromptDismissed(userUid);
+    setLocalMigrationCandidate(null);
     setSyncError(null);
-    return updated;
-  }, [cancelPendingSave]);
+
+    return {
+      importedCount: gamesToAdd.length,
+      source: candidate.source,
+    };
+  }, [cacheKey, cloudMode, localMigrationCandidate, userUid]);
+
+  const dismissLocalMigrationPrompt = useCallback(() => {
+    if (userUid) {
+      markMigrationPromptDismissed(userUid);
+    }
+    setLocalMigrationCandidate(null);
+  }, [userUid]);
 
   const exportLibraryJson = useCallback(() => {
     const dataStr = JSON.stringify(library, null, 2);
@@ -649,12 +1487,19 @@ export function useLibrary(enabled = true) {
     library,
     loading,
     syncError,
+    cloudSyncEnabled: cloudMode,
+    localMigrationCandidate,
+    importLocalLibraryToCloud,
+    dismissLocalMigrationPrompt,
     addGame,
     updateGame,
     deleteGame,
     toggleSentiment,
     togglePlatinum,
+    setStarRating,
+    setScoreRating,
     moveGameToStatus,
+    moveGameStep,
     moveGameBoundary,
     commitReorderedGames,
     togglePausedCollapsed,
@@ -662,6 +1507,14 @@ export function useLibrary(enabled = true) {
     dismissRecommendation,
     resetDismissedRecommendations,
     setCategorySort,
+    setLayoutMode,
+    setRatingSystem,
+    toggleCategoryVisibility,
+    setAutoHideEmptyCategories,
+    setShowRecommendations,
+    setRightPanelOpen,
+    toggleRightPanelOpen,
+    setUiZoomPercent,
     clearSampleData,
     restoreSampleData,
     importLibraryJson,
