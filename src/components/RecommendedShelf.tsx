@@ -276,6 +276,14 @@ export function RecommendedShelf({
       return;
     }
 
+    // Let horizontal tag/metadata scrollers swipe independently without changing the card
+    const targetEl = e.target as HTMLElement | null;
+    const scroller = targetEl?.closest('[data-tag-scroller="true"]') as HTMLElement | null;
+    if (scroller && scroller.scrollWidth > scroller.clientWidth + 2) {
+      resetTouchSession();
+      return;
+    }
+
     const touch = e.touches[0];
     touchSessionRef.current = {
       startX: touch.clientX,
@@ -575,24 +583,27 @@ export function RecommendedShelf({
                 </div>
               </div>
 
-              {/* Badges Row: Release Date, Platforms, Rating / Hype, Genres */}
-              <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
+              {/* Badges Row: Single-line horizontally scrollable Release Date, Platforms, Rating / Hype, Genres */}
+              <div
+                data-tag-scroller="true"
+                className="flex flex-nowrap items-center gap-1 sm:gap-1.5 overflow-x-auto no-scrollbar whitespace-nowrap"
+              >
                 {releaseLabel && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[#FF9F43]/35 bg-[#FF9F43]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-[#FFD8A8]">
-                    <Calendar className="w-2.5 h-2.5" />
+                  <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md border border-[#FF9F43]/35 bg-[#FF9F43]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-[#FFD8A8]">
+                    <Calendar className="w-2.5 h-2.5 shrink-0" />
                     <span>{releaseLabel}</span>
                   </span>
                 )}
 
-                <span className="inline-flex items-center gap-0.5 rounded-md border border-white/[0.1] bg-[#090612]/70 px-1 sm:px-1.5 py-0 sm:py-0.5">
+                <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-0.5 rounded-md border border-white/[0.1] bg-[#090612]/70 px-1 sm:px-1.5 py-0 sm:py-0.5">
                   {activeGame.platforms.map((platform) => (
                     <PlatformIcon key={platform} platform={platform} size="sm" />
                   ))}
                 </span>
 
                 {activeGame.totalRating !== null && (
-                  <span className="inline-flex items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-bold text-[#9CF7FF] tabular-nums">
-                    <Star className="w-2.5 h-2.5 fill-[#00F0FF] text-[#00F0FF]" />
+                  <span className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md border border-[#00F0FF]/40 bg-[#00F0FF]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-bold text-[#9CF7FF] tabular-nums">
+                    <Star className="w-2.5 h-2.5 shrink-0 fill-[#00F0FF] text-[#00F0FF]" />
                     <span>{activeGame.totalRating}</span>
                   </span>
                 )}
@@ -601,19 +612,17 @@ export function RecommendedShelf({
                   <span
                     className={`${
                       activeGame.totalRating !== null ? 'hidden sm:inline-flex' : 'inline-flex'
-                    } items-center gap-1 rounded-md border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-pink-100 tabular-nums`}
+                    } shrink-0 whitespace-nowrap items-center gap-1 rounded-md border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold text-pink-100 tabular-nums`}
                   >
-                    <Flame className="w-2.5 h-2.5 text-[#FF4DA6]" />
+                    <Flame className="w-2.5 h-2.5 shrink-0 text-[#FF4DA6]" />
                     <span>{activeGame.hypes} Hype</span>
                   </span>
                 )}
 
-                {(activeGame.genres ?? []).slice(0, 3).map((genre, idx) => (
+                {(activeGame.genres ?? []).slice(0, 3).map((genre) => (
                   <span
                     key={genre}
-                    className={`${
-                      idx > 0 ? 'hidden sm:inline-flex' : 'inline-flex'
-                    } rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0 sm:py-0.5 text-[10px] font-medium text-slate-300`}
+                    className="inline-flex shrink-0 whitespace-nowrap rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0 sm:py-0.5 text-[10px] font-medium text-slate-300"
                   >
                     {formatGenreLabel(genre)}
                   </span>
@@ -627,9 +636,9 @@ export function RecommendedShelf({
                 'No synopsis available from IGDB yet — add it to your library to view trailers and custom notes.'}
             </p>
 
-            {/* Bottom: Side-by-Side Action Buttons + Neat Pager */}
-            <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-1">
-              <div className="flex flex-nowrap items-center gap-1 sm:gap-1.5">
+            {/* Bottom: Single-Row Action Buttons + Desktop Pager */}
+            <div className="flex flex-nowrap items-center justify-between gap-1.5 sm:gap-2">
+              <div className="flex flex-nowrap items-center gap-1 sm:gap-1.5 min-w-0">
                 {isUpcomingGame ? (
                   <button
                     type="button"
@@ -672,25 +681,27 @@ export function RecommendedShelf({
                     type="button"
                     onClick={onResetDismissed}
                     title="Restore all dismissed recommended games"
-                    className="inline-flex items-center gap-1 rounded-md border border-[#FF2E97]/35 bg-[#FF2E97]/15 px-1.5 sm:px-2 py-0.5 text-[10px] font-medium text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
+                    aria-label={`Reset ${dismissedIds.length} hidden recommendations`}
+                    className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-[#FF2E97]/35 bg-[#FF2E97]/15 px-1.5 sm:px-2 py-0.5 text-[10px] font-medium text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
                   >
-                    <RotateCcw className="w-2.5 h-2.5" />
-                    <span>Reset hidden ({dismissedIds.length})</span>
+                    <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+                    <span className="hidden sm:inline">Reset hidden ({dismissedIds.length})</span>
+                    <span className="sm:hidden tabular-nums">{dismissedIds.length}</span>
                   </button>
                 )}
 
                 {deckLength > 1 && (
-                  <div className="inline-flex items-center gap-0.5 sm:gap-1">
+                  <div className="hidden sm:inline-flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => advance(-1)}
                       title="Previous recommendation"
                       aria-label="Previous recommendation"
-                      className="inline-flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
                     >
-                      <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                      <ChevronLeft className="w-3.5 h-3.5" />
                     </button>
-                    <span className="min-w-[32px] sm:min-w-[38px] text-center text-[10px] sm:text-[10.5px] font-medium text-slate-400 tabular-nums">
+                    <span className="min-w-[38px] text-center text-[10.5px] font-medium text-slate-400 tabular-nums">
                       {safeIndex + 1} / {deckLength}
                     </span>
                     <button
@@ -698,9 +709,9 @@ export function RecommendedShelf({
                       onClick={() => advance(1)}
                       title="Next recommendation"
                       aria-label="Next recommendation"
-                      className="inline-flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/70 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] transition-colors"
                     >
-                      <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                      <ChevronRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 )}

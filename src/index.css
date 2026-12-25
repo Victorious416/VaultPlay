@@ -47,6 +47,15 @@
   -webkit-app-region: no-drag;
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Custom ultra-slim Vice scrollbars */
 ::-webkit-scrollbar {
   width: 5px;
