@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2319,5 +2320,265 @@ describe('20. Settings Upgrade: Layouts, Non-Destructive Ratings, Visibility & U
     expect(matchesNumericRatingFilter(game, 'ten_point', '8plus')).toBe(true);
     expect(matchesNumericRatingFilter(game, 'ten_point', '9plus')).toBe(false);
     expect(matchesNumericRatingFilter(game, 'ten_point', 'unrated')).toBe(false);
+  });
+});
+
+describe('21. igdbProxy Cloud Function Rate Limiting, Firestore Caching & 429 Handling', () => {
+  interface MockDocData {
+    [key: string]: unknown;
+  }
+
+  function createMockFirestore() {
+    const store = new Map<string, MockDocData>();
+
+    function makeDocRef(key: string) {
+      return {
+        path: key,
+        async get() {
+          const data = store.get(key);
+          return {
+            exists: data !== undefined,
+            data: () => (data ? { ...data } : undefined),
+          };
+        },
+        async set(data: MockDocData) {
+          store.set(key, { ...data });
+        },
+      };
+    }
+
+    return {
+      store,
+      collection(name: string) {
+        return {
+          doc(id: string) {
+            return makeDocRef(`${name}/${id}`);
+          },
+        };
+      },
+      async runTransaction<T>(fn: (tx: {
+        get: (ref: ReturnType<typeof makeDocRef>) => Promise<{ exists: boolean; data: () => MockDocData | undefined }>;
+        set: (ref: ReturnType<typeof makeDocRef>, data: MockDocData) => void;
+      }) => Promise<T>): Promise<T> {
+        const pendingSets: Array<{ ref: ReturnType<typeof makeDocRef>; data: MockDocData }> = [];
+        const tx = {
+          get: (ref: ReturnType<typeof makeDocRef>) => ref.get(),
+          set: (ref: ReturnType<typeof makeDocRef>, data: MockDocData) => {
+            pendingSets.push({ ref, data });
+          },
+        };
+        const result = await fn(tx);
+        for (const item of pendingSets) {
+          store.set(item.ref.path, { ...item.data });
+        }
+        return result;
+      },
+    };
+  }
+
+  const req = createRequire(import.meta.url);
+  const fnModule = req('../functions/index.js') as {
+    igdbProxy: unknown;
+    _test: {
+      MAX_REQUESTS_PER_MINUTE: number;
+      RATE_LIMIT_WINDOW_MS: number;
+      TTL_RECOMMENDATIONS_MS: number;
+      TTL_SEARCH_MS: number;
+      TTL_GAME_DETAILS_MS: number;
+      buildIgdbCacheKey: (endpoint: string, query: string) => string;
+      classifyIgdbQueryTtl: (query: string) => { category: string; ttlMs: number };
+      trimIgdbPayload: (raw: unknown) => Array<Record<string, unknown>>;
+      handleIgdbProxyRequest: (
+        request: { auth?: { uid: string }; data?: { endpoint?: string; query?: string } },
+        deps: Record<string, unknown>
+      ) => Promise<unknown>;
+      ensureDefaultApp: () => { name: string };
+      getDb: () => unknown;
+      resetTokenCache: () => void;
+    };
+  };
+  const helpers = fnModule._test;
+
+  afterEach(() => {
+    helpers.resetTokenCache();
+  });
+
+  it('keeps _test non-enumerable, initializes [DEFAULT] app safely, and classifies TTLs & deterministic cache keys', () => {
+    expect(Object.keys(fnModule)).toEqual(['igdbProxy']);
+    expect(helpers.ensureDefaultApp().name).toBe('[DEFAULT]');
+    expect(helpers.getDb()).toBeTruthy();
+
+    // Regression: even when a named internal Firebase Admin app exists, ensureDefaultApp() returns [DEFAULT]
+    const adminApp = req('../functions/node_modules/firebase-admin/lib/app/index.js') as {
+      getApps: () => Array<{ name: string }>;
+      initializeApp: (opts?: Record<string, unknown>, name?: string) => { name: string };
+    };
+    if (!adminApp.getApps().some((a) => a.name === '__FIREBASE_INTERNAL_TEST__')) {
+      adminApp.initializeApp({ projectId: 'demo-test' }, '__FIREBASE_INTERNAL_TEST__');
+    }
+    expect(adminApp.getApps().length).toBeGreaterThan(1);
+    expect(helpers.ensureDefaultApp().name).toBe('[DEFAULT]');
+
+    expect(helpers.MAX_REQUESTS_PER_MINUTE).toBe(30);
+    expect(helpers.TTL_RECOMMENDATIONS_MS).toBe(6 * 60 * 60 * 1000);
+    expect(helpers.TTL_SEARCH_MS).toBe(60 * 60 * 1000);
+    expect(helpers.TTL_GAME_DETAILS_MS).toBe(24 * 60 * 60 * 1000);
+
+    expect(
+      helpers.classifyIgdbQueryTtl(
+        'fields name; where platforms = (6, 130, 167) & first_release_date > 1798000000; sort hypes desc; limit 30;'
+      )
+    ).toEqual({ category: 'recommendations', ttlMs: helpers.TTL_RECOMMENDATIONS_MS });
+
+    expect(
+      helpers.classifyIgdbQueryTtl('search "Elden Ring"; fields name; limit 12;')
+    ).toEqual({ category: 'search', ttlMs: helpers.TTL_SEARCH_MS });
+
+    expect(
+      helpers.classifyIgdbQueryTtl('where id = 119133; fields summary, videos.video_id; limit 1;')
+    ).toEqual({ category: 'game_details', ttlMs: helpers.TTL_GAME_DETAILS_MS });
+
+    // Case-insensitive search terms share cache key
+    expect(
+      helpers.buildIgdbCacheKey('games', 'search "Hades II"; fields name; limit 12;')
+    ).toBe(
+      helpers.buildIgdbCacheKey('games', '  search "hades ii";   fields name; limit 12; ')
+    );
+
+    // Recommendation queries differing by a few seconds within the same hour share cache key
+    const k1 = helpers.buildIgdbCacheKey(
+      'games',
+      'fields name; where first_release_date > 1798002010; sort hypes desc; limit 30;'
+    );
+    const k2 = helpers.buildIgdbCacheKey(
+      'games',
+      'fields name; where first_release_date > 1798002599; sort hypes desc; limit 30;'
+    );
+    expect(k1).toBe(k2);
+  });
+
+  it('rejects unauthenticated callers, enforces 30 req/min rate limit, caches trimmed results, and maps HTTP 429', async () => {
+    const mockDb = createMockFirestore();
+    let clockMs = 1_798_000_000_000;
+    let igdbCalls = 0;
+
+    const mockFetch = vi.fn(async (url: string) => {
+      if (url.includes('id.twitch.tv/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'tw_tok', expires_in: 3600 }), {
+          status: 200,
+        });
+      }
+      igdbCalls += 1;
+      return new Response(
+        JSON.stringify([
+          {
+            id: 119133,
+            name: 'Elden Ring',
+            summary: 'Rise, Tarnished.',
+            cover: { id: 99, image_id: 'co4jni', url: '//unused' },
+            videos: [
+              { id: 1, video_id: 'E3Huy2cdih0', name: 'Launch Trailer' },
+              { id: 2, video_id: 'extra_unused' },
+            ],
+            genres: [{ id: 12, name: 'Role-playing (RPG)', slug: 'rpg' }],
+            platforms: [{ id: 167, name: 'PlayStation 5', abbreviation: 'PS5', slug: 'ps5' }],
+            first_release_date: 1645747200,
+            release_dates: [{ id: 1, human: 'Feb 25, 2022', region: 8 }],
+            unused_heavy_field: 'x'.repeat(500),
+          },
+        ]),
+        { status: 200 }
+      );
+    });
+
+    const deps = {
+      db: mockDb,
+      fetchFn: mockFetch,
+      nowFn: () => clockMs,
+      clientId: 'cid',
+      clientSecret: 'csec',
+    };
+
+    // Unauthenticated rejected
+    await expect(
+      helpers.handleIgdbProxyRequest({ data: { endpoint: 'games', query: 'fields name; limit 1;' } }, deps)
+    ).rejects.toMatchObject({ code: 'unauthenticated' });
+
+    // First search misses cache, fetches IGDB, trims payload, and writes cache
+    const searchQuery = 'search "Elden Ring"; fields name; limit 12;';
+    const res1 = (await helpers.handleIgdbProxyRequest(
+      { auth: { uid: 'user-a' }, data: { endpoint: 'games', query: searchQuery } },
+      deps
+    )) as Array<Record<string, unknown>>;
+    expect(igdbCalls).toBe(1);
+    expect(res1).toHaveLength(1);
+    expect(res1[0].unused_heavy_field).toBeUndefined();
+    expect(res1[0].cover).toEqual({ image_id: 'co4jni' });
+    expect(res1[0].videos).toEqual([{ video_id: 'E3Huy2cdih0' }]);
+    expect(res1[0].release_dates).toEqual([{ human: 'Feb 25, 2022' }]);
+
+    // Second identical search hits Firestore cache (0 extra IGDB calls)
+    clockMs += 1000;
+    const res2 = await helpers.handleIgdbProxyRequest(
+      { auth: { uid: 'user-a' }, data: { endpoint: 'games', query: searchQuery } },
+      deps
+    );
+    expect(igdbCalls).toBe(1);
+    expect(res2).toEqual(res1);
+
+    // After 1h search TTL expires, re-fetches from IGDB
+    clockMs += helpers.TTL_SEARCH_MS + 1000;
+    await helpers.handleIgdbProxyRequest(
+      { auth: { uid: 'user-a' }, data: { endpoint: 'games', query: searchQuery } },
+      deps
+    );
+    expect(igdbCalls).toBe(2);
+
+    // Enforce 30 req/min per-user limit (1 already used in current window -> 29 more allowed)
+    for (let i = 0; i < 29; i += 1) {
+      await helpers.handleIgdbProxyRequest(
+        { auth: { uid: 'user-a' }, data: { endpoint: 'games', query: searchQuery } },
+        deps
+      );
+    }
+    await expect(
+      helpers.handleIgdbProxyRequest(
+        { auth: { uid: 'user-a' }, data: { endpoint: 'games', query: searchQuery } },
+        deps
+      )
+    ).rejects.toMatchObject({ code: 'resource-exhausted' });
+
+    // Other user is unaffected by user-a's limit
+    await expect(
+      helpers.handleIgdbProxyRequest(
+        { auth: { uid: 'user-b' }, data: { endpoint: 'games', query: searchQuery } },
+        deps
+      )
+    ).resolves.toEqual(res1);
+
+    // After 60s window expires, user-a is allowed again
+    clockMs += helpers.RATE_LIMIT_WINDOW_MS + 1000;
+    await expect(
+      helpers.handleIgdbProxyRequest(
+        { auth: { uid: 'user-a' }, data: { endpoint: 'games', query: searchQuery } },
+        deps
+      )
+    ).resolves.toEqual(res1);
+
+    // Upstream IGDB HTTP 429 maps to resource-exhausted
+    const mockFetch429 = vi.fn(async (url: string) => {
+      if (url.includes('id.twitch.tv/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'tw_tok', expires_in: 3600 }), {
+          status: 200,
+        });
+      }
+      return new Response('Too Many Requests', { status: 429 });
+    });
+    await expect(
+      helpers.handleIgdbProxyRequest(
+        { auth: { uid: 'user-c' }, data: { endpoint: 'games', query: 'search "Rate Limited"; fields name; limit 12;' } },
+        { ...deps, fetchFn: mockFetch429 }
+      )
+    ).rejects.toMatchObject({ code: 'resource-exhausted' });
   });
 });

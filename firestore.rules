@@ -1,0 +1,290 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: igdbCache
+// Document ID: {cacheKey} (SHA-256 hex digest of normalized query)
+// Access: Server-only (Cloud Functions Admin SDK bypasses rules).
+//         All client reads and writes are denied.
+//
+// Collection: igdbRateLimits
+// Document ID: {uid} (Firebase Auth UID)
+// Access: Server-only (Cloud Functions Admin SDK bypasses rules).
+//         All client reads and writes are denied.
+//
+// Collection: users
+// Document ID: {uid} (must match request.auth.uid)
+// Fields:
+//   - version: int (required, must equal 1) - library schema version
+//   - seeded: bool (required) - whether starter sample games were seeded
+//   - preferences: map (required, max 50 keys; optional/future keys allowed)
+//       - pausedColumnCollapsed: bool (optional)
+//       - categorySorts: map (optional, max 20 entries)
+//       - recommendedCollapsed: bool (optional)
+//       - dismissedRecommendationIds: list (optional, max 2000 items)
+//       - layoutMode: string (optional, 'hybrid' | 'covers' | 'lanes')
+//       - ratingSystem: string (optional, 'reactions' | 'stars' | 'ten_point')
+//       - hiddenCategories: list (optional, max 20 items)
+//       - autoHideEmptyCategories: bool (optional)
+//       - showRecommendations: bool (optional)
+//       - rightPanelOpen: bool (optional)
+//       - uiZoomPercent: number (optional, 70..150)
+//   - updatedAt: string (required, ISO 8601 date string, 1..64 chars)
+//
+// Subcollection: users/{uid}/games
+// Document ID: {gameId} (must match data.id; immutable on update)
+// Required Fields:
+//   - id: string (1..200 chars, must equal gameId)
+//   - title: string (1..300 chars)
+//   - status: string ('now_playing' | 'in_queue' | 'upcoming' | 'completed' | 'paused_dropped')
+//   - order: number (-1000000..1000000)
+//   - platforms: list (1..10 items, valid platform keys)
+//   - coverUrl: string (https://, http://, or data:image/, 1..16384 chars) | null
+//   - customCoverUrl: string (https://, http://, or data:image/, 1..16384 chars) | null
+//   - firstReleaseTimestamp: number (-8640000000000..8640000000000) | null
+//   - releaseDateHuman: string (0..100 chars) | null
+//   - sentiment: string ('love' | 'like' | 'dislike') | null
+//   - summary: string (0..20000 chars) | null
+//   - videoUrl: string (https:// or http://, 1..2048 chars) | null
+//   - notes: string (0..50000 chars)
+//   - createdAt: string (ISO 8601 date string, 1..64 chars)
+//       Note: Not locked immutable on update because client JSON backup imports
+//       (replaceFirestoreLibrary) overwrite existing doc IDs via batch.set().
+//   - updatedAt: string (ISO 8601 date string, 1..64 chars)
+// Optional Fields:
+//   - igdbId: number (0..10000000000)
+//   - externalId: string (1..200 chars)
+//   - supportedPlatforms: list (1..10 items, valid platform keys)
+//   - platinumed: bool
+//   - isSample: bool
+//   - starRating: number (1..5)
+//   - scoreRating: number (1..10)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() > 0 &&
+        dateStr.size() <= 64 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})?$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() > 0 &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidCoverUrl(url) {
+      return url is string &&
+        url.size() > 0 &&
+        url.size() <= 16384 &&
+        (
+          url.matches("^https://.*") ||
+          url.matches("^http://.*") ||
+          url.matches("^data:image/.*")
+        );
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isValidPlatforms(platforms) {
+      return platforms is list &&
+        platforms.size() >= 1 &&
+        platforms.size() <= 10 &&
+        platforms.hasOnly(['playstation', 'xbox', 'switch', 'pc', 'steam_deck', 'mobile']);
+    }
+
+    function isValidGameStatus(status) {
+      return status is string &&
+        status in ['now_playing', 'in_queue', 'upcoming', 'completed', 'paused_dropped'];
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidPreferences(prefs) {
+      return prefs is map &&
+        prefs.size() <= 50 &&
+        (!('pausedColumnCollapsed' in prefs) || prefs.pausedColumnCollapsed is bool) &&
+        (!('categorySorts' in prefs) || (prefs.categorySorts is map && prefs.categorySorts.size() <= 20)) &&
+        (!('recommendedCollapsed' in prefs) || prefs.recommendedCollapsed is bool) &&
+        (!('dismissedRecommendationIds' in prefs) || isValidList(prefs.dismissedRecommendationIds, 2000)) &&
+        (!('layoutMode' in prefs) || (prefs.layoutMode is string && prefs.layoutMode.size() > 0 && prefs.layoutMode.size() <= 64)) &&
+        (!('ratingSystem' in prefs) || (prefs.ratingSystem is string && prefs.ratingSystem.size() > 0 && prefs.ratingSystem.size() <= 64)) &&
+        (!('hiddenCategories' in prefs) || isValidList(prefs.hiddenCategories, 20)) &&
+        (!('autoHideEmptyCategories' in prefs) || prefs.autoHideEmptyCategories is bool) &&
+        (!('showRecommendations' in prefs) || prefs.showRecommendations is bool) &&
+        (!('rightPanelOpen' in prefs) || prefs.rightPanelOpen is bool) &&
+        (!('uiZoomPercent' in prefs) || (prefs.uiZoomPercent is number && prefs.uiZoomPercent >= 70 && prefs.uiZoomPercent <= 150));
+    }
+
+    function isValidUserDoc(data) {
+      return hasRequiredFields(['version', 'seeded', 'preferences', 'updatedAt']) &&
+        hasOnlyAllowedFields(['version', 'seeded', 'preferences', 'updatedAt']) &&
+        data.version is int &&
+        data.version == 1 &&
+        data.seeded is bool &&
+        isValidPreferences(data.preferences) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidGame(data, gameId) {
+      return hasRequiredFields([
+          'id',
+          'title',
+          'status',
+          'order',
+          'platforms',
+          'coverUrl',
+          'customCoverUrl',
+          'firstReleaseTimestamp',
+          'releaseDateHuman',
+          'sentiment',
+          'summary',
+          'videoUrl',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id',
+          'title',
+          'status',
+          'order',
+          'platforms',
+          'coverUrl',
+          'customCoverUrl',
+          'firstReleaseTimestamp',
+          'releaseDateHuman',
+          'sentiment',
+          'summary',
+          'videoUrl',
+          'notes',
+          'createdAt',
+          'updatedAt',
+          'igdbId',
+          'externalId',
+          'supportedPlatforms',
+          'platinumed',
+          'isSample',
+          'starRating',
+          'scoreRating'
+        ]) &&
+        data.id is string &&
+        data.id.size() > 0 &&
+        data.id.size() <= 200 &&
+        data.id == gameId &&
+        data.title is string &&
+        data.title.size() > 0 &&
+        data.title.size() <= 300 &&
+        isValidGameStatus(data.status) &&
+        data.order is number &&
+        data.order >= -1000000 &&
+        data.order <= 1000000 &&
+        isValidPlatforms(data.platforms) &&
+        (data.coverUrl == null || isValidCoverUrl(data.coverUrl)) &&
+        (data.customCoverUrl == null || isValidCoverUrl(data.customCoverUrl)) &&
+        (data.firstReleaseTimestamp == null || (
+          data.firstReleaseTimestamp is number &&
+          data.firstReleaseTimestamp >= -8640000000000 &&
+          data.firstReleaseTimestamp <= 8640000000000
+        )) &&
+        (data.releaseDateHuman == null || (
+          data.releaseDateHuman is string &&
+          data.releaseDateHuman.size() <= 100
+        )) &&
+        (data.sentiment == null || (
+          data.sentiment is string &&
+          data.sentiment in ['love', 'like', 'dislike']
+        )) &&
+        (data.summary == null || (
+          data.summary is string &&
+          data.summary.size() <= 20000
+        )) &&
+        (data.videoUrl == null || isValidUrl(data.videoUrl)) &&
+        data.notes is string &&
+        data.notes.size() <= 50000 &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt) &&
+        (!('igdbId' in data) || (data.igdbId is number && data.igdbId >= 0 && data.igdbId <= 10000000000)) &&
+        (!('externalId' in data) || (data.externalId is string && data.externalId.size() > 0 && data.externalId.size() <= 200)) &&
+        (!('supportedPlatforms' in data) || isValidPlatforms(data.supportedPlatforms)) &&
+        (!('platinumed' in data) || data.platinumed is bool) &&
+        (!('isSample' in data) || data.isSample is bool) &&
+        (!('starRating' in data) || (data.starRating is number && data.starRating >= 1 && data.starRating <= 5)) &&
+        (!('scoreRating' in data) || (data.scoreRating is number && data.scoreRating >= 1 && data.scoreRating <= 10));
+    }
+
+    // ===============================================================
+    // Server-Only Collections (Cloud Functions Admin SDK bypasses rules)
+    // ===============================================================
+
+    match /igdbCache/{cacheKey} {
+      allow read, write: if false;
+    }
+
+    match /igdbRateLimits/{uid} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // User Library Data (Owner-Only)
+    // ===============================================================
+
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidUserDoc(request.resource.data);
+      allow update: if isOwner(uid) && isValidUserDoc(request.resource.data);
+      allow delete: if false;
+
+      match /games/{gameId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidGame(request.resource.data, gameId);
+        allow update: if isOwner(uid) &&
+          isValidGame(request.resource.data, gameId) &&
+          request.resource.data.id == resource.data.id;
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny Fallback
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

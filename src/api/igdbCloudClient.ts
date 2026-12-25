@@ -120,6 +120,13 @@ function createAbortError(): Error {
   return err;
 }
 
+function isRateLimitError(err: unknown): boolean {
+  if (err && typeof err === 'object' && 'code' in err && typeof err.code === 'string') {
+    return err.code === 'functions/resource-exhausted' || err.code === 'resource-exhausted';
+  }
+  return false;
+}
+
 function extractCallableErrorMessage(err: unknown): string {
   if (err && typeof err === 'object') {
     const obj = err as { code?: unknown; message?: unknown };
@@ -127,6 +134,11 @@ function extractCallableErrorMessage(err: unknown): string {
     const code = typeof obj.code === 'string' ? obj.code.trim() : '';
     if (code === 'functions/unauthenticated' || code === 'unauthenticated') {
       return 'Sign in to Firebase to query IGDB.';
+    }
+    if (code === 'functions/resource-exhausted' || code === 'resource-exhausted') {
+      return message
+        ? message.replace(/^Firebase:\s*/i, '').trim()
+        : 'Rate limit exceeded. Please wait a moment and try again.';
     }
     if (message) return message.replace(/^Firebase:\s*/i, '').trim();
     if (code) return `igdbProxy error (${code})`;
@@ -254,14 +266,17 @@ export async function cloudSearchCatalog(
       throw err;
     }
     const message = extractCallableErrorMessage(err);
-    markCloudError(message);
+    const rateLimited = isRateLimitError(err);
+    if (!rateLimited) {
+      markCloudError(message);
+    }
     return {
       results: [],
       provider: 'igdb',
       cached: false,
       fallbackActive: false,
       networkUnavailable: true,
-      message: `Could not reach IGDB Cloud Proxy (${message}).`,
+      message: rateLimited ? message : `Could not reach IGDB Cloud Proxy (${message}).`,
     };
   }
 }
@@ -316,7 +331,10 @@ async function fetchSingleCloudRecMode(
       throw err;
     }
     const message = extractCallableErrorMessage(err);
-    markCloudError(message);
+    const rateLimited = isRateLimitError(err);
+    if (!rateLimited) {
+      markCloudError(message);
+    }
     return {
       mode,
       results: [],
@@ -324,7 +342,9 @@ async function fetchSingleCloudRecMode(
       fetchedAt: null,
       igdbConfigured: true,
       networkUnavailable: true,
-      message: `Could not reach IGDB Cloud Proxy (${message}). Try again shortly.`,
+      message: rateLimited
+        ? message
+        : `Could not reach IGDB Cloud Proxy (${message}). Try again shortly.`,
     };
   }
 }
