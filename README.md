@@ -2,7 +2,18 @@
 
 VaultPlay is a sleek, cross-platform video game tracker built for **Windows**, **Android**, and **Web**. Track what you're playing, line up what's next, discover upcoming releases, and keep your entire library synced in real time—with zero API setup.
 
-<img width="1534" height="900" alt="VaultPlay Screenshot" src="https://github.com/user-attachments/assets/b74f0a70-fec9-456a-8335-4d30dea42861" />
+<table>
+  <tr>
+    <td align="center" valign="top" width="77%">
+      <b>Windows</b><br /><br />
+      <img src="https://github.com/user-attachments/assets/b74f0a70-fec9-456a-8335-4d30dea42861" alt="VaultPlay Windows" width="100%" />
+    </td>
+    <td align="center" valign="top" width="23%">
+      <b>Android</b><br /><br />
+      <img src="https://github.com/user-attachments/assets/caf39b8e-7d71-43c9-97f8-6fbc48c48c53" alt="VaultPlay Android" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ## ✨ Why You'll Love It
 
