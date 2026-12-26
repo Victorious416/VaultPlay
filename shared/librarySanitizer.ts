@@ -1,7 +1,6 @@
 import {
   CATEGORY_SORT_OPTIONS,
   GAME_STATUSES,
-  LAYOUT_MODES,
   PLATFORMS,
   RATING_SYSTEMS,
   type CategorySortMode,
@@ -18,8 +17,15 @@ import {
 const VALID_STATUSES = new Set<GameStatus>(GAME_STATUSES.map((s) => s.key));
 const VALID_PLATFORMS = new Set<PlatformKey>(PLATFORMS.map((p) => p.key));
 const VALID_SORT_MODES = new Set<CategorySortMode>(CATEGORY_SORT_OPTIONS.map((o) => o.key));
-const VALID_LAYOUT_MODES = new Set<LayoutMode>(LAYOUT_MODES.map((m) => m.key));
 const VALID_RATING_SYSTEMS = new Set<RatingSystem>(RATING_SYSTEMS.map((r) => r.key));
+
+/**
+ * Normalizes any saved layout mode value. Migrates legacy modes (e.g. removed modes)
+ * cleanly to `'hybrid'`.
+ */
+export function normalizeLayoutMode(input: unknown): LayoutMode {
+  return input === 'covers' ? 'covers' : 'hybrid';
+}
 
 export function sanitizeStarRating(input: unknown): number | undefined {
   if (typeof input !== 'number' || !Number.isFinite(input)) return undefined;
@@ -189,8 +195,8 @@ export function sanitizePreferences(raw: unknown): UserPreferences {
     : [];
 
   const layoutMode: LayoutMode | undefined =
-    typeof obj.layoutMode === 'string' && VALID_LAYOUT_MODES.has(obj.layoutMode as LayoutMode)
-      ? (obj.layoutMode as LayoutMode)
+    typeof obj.layoutMode === 'string' && obj.layoutMode.trim()
+      ? normalizeLayoutMode(obj.layoutMode)
       : undefined;
 
   const ratingSystem: RatingSystem | undefined =

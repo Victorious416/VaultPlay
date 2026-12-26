@@ -5,6 +5,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import {
+  normalizeLayoutMode,
   sanitizeGame,
   sanitizePreferences,
 } from '../../shared/librarySanitizer.js';
@@ -131,7 +132,7 @@ export function serializeUserDocForFirestore(state: LibraryState): Record<string
       categorySorts,
       recommendedCollapsed: Boolean(state.preferences.recommendedCollapsed),
       dismissedRecommendationIds: dismissed,
-      layoutMode: state.preferences.layoutMode ?? 'hybrid',
+      layoutMode: normalizeLayoutMode(state.preferences.layoutMode),
       ratingSystem: state.preferences.ratingSystem ?? 'reactions',
       hiddenCategories,
       autoHideEmptyCategories: Boolean(state.preferences.autoHideEmptyCategories),

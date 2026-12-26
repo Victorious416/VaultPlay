@@ -32,14 +32,13 @@ export const PLATFORMS: { key: PlatformKey; label: string }[] = [
 
 export type Sentiment = 'love' | 'like' | 'dislike' | null;
 
-export type LayoutMode = 'hybrid' | 'covers' | 'lanes';
+export type LayoutMode = 'hybrid' | 'covers';
 
 export type RatingSystem = 'reactions' | 'stars' | 'ten_point';
 
 export const LAYOUT_MODES: Array<{ key: LayoutMode; label: string; description: string }> = [
   { key: 'hybrid', label: 'Hybrid', description: 'Rows with thumbnails' },
   { key: 'covers', label: 'Covers', description: '3:4 poster grid' },
-  { key: 'lanes', label: 'Lanes', description: 'Compact text rows' },
 ];
 
 export const RATING_SYSTEMS: Array<{ key: RatingSystem; label: string; description: string }> = [

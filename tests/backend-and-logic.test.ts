@@ -23,8 +23,8 @@ import {
 } from '../server/runtimePaths.js';
 import { LIBRARY_FILENAME, LibraryStorage } from '../server/storage.js';
 import { TwitchTokenManager, type FetchLike } from '../server/twitchAuth.js';
-import { sanitizeLibraryPayload } from '../shared/librarySanitizer.js';
-import type { GameItem, LibraryState, RecommendedGame } from '../shared/types.js';
+import { normalizeLayoutMode, sanitizeLibraryPayload } from '../shared/librarySanitizer.js';
+import { LAYOUT_MODES, type GameItem, type LibraryState, type RecommendedGame } from '../shared/types.js';
 import {
   API_BASE_URL_CHANGED_EVENT,
   API_BASE_URL_STORAGE_KEY,
@@ -64,15 +64,20 @@ import {
 } from '../src/lib/firestoreLibrary.js';
 import { resolveBackNavigationAction } from '../src/utils/backNavigation.js';
 import {
+  MOBILE_TOUCH_DRAG_ACTIVATION,
   ROW_LONG_PRESS_MS,
   hasExceededLongPressMoveTolerance,
 } from '../src/utils/longPress.js';
 import {
   DEFAULT_UI_ZOOM,
+  DEVICE_PREFS_STORAGE_KEY_PREFIX,
   clampUiZoomPercent,
   getVisibleCategoryStatuses,
   matchesNumericRatingFilter,
+  readDevicePreferences,
+  resolveDeviceProfile,
   stepUiZoomPercent,
+  writeDevicePreferences,
 } from '../src/utils/preferences.js';
 import {
   buildShuffledSpotlightDeck,
@@ -1663,6 +1668,10 @@ describe('15. Game Row Long-Press Move Tolerance', () => {
     expect(hasExceededLongPressMoveTolerance(100, 100, 110, 100)).toBe(true);
     expect(hasExceededLongPressMoveTolerance(100, 100, 107, 107)).toBe(true);
     expect(hasExceededLongPressMoveTolerance(Number.NaN, 100, 100, 100)).toBe(true);
+
+    // Mobile cover-art touch drag engages faster than row long-press menu
+    expect(MOBILE_TOUCH_DRAG_ACTIVATION).toEqual({ delay: 220, tolerance: 8 });
+    expect(MOBILE_TOUCH_DRAG_ACTIVATION.delay).toBeLessThan(ROW_LONG_PRESS_MS);
   });
 });
 
@@ -2580,5 +2589,78 @@ describe('21. igdbProxy Cloud Function Rate Limiting, Firestore Caching & 429 Ha
         { ...deps, fetchFn: mockFetch429 }
       )
     ).rejects.toMatchObject({ code: 'resource-exhausted' });
+  });
+});
+
+describe('22. Hybrid/Covers Only, Legacy Mode Migration & Per-Device Preferences', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('exposes only hybrid and covers layout modes and migrates legacy lanes preference to hybrid', () => {
+    expect(LAYOUT_MODES.map((m) => m.key)).toEqual(['hybrid', 'covers']);
+    expect(normalizeLayoutMode('covers')).toBe('covers');
+    expect(normalizeLayoutMode('hybrid')).toBe('hybrid');
+    expect(normalizeLayoutMode('lanes')).toBe('hybrid');
+    expect(normalizeLayoutMode('unknown')).toBe('hybrid');
+
+    const migrated = sanitizeLibraryPayload({
+      games: [],
+      preferences: {
+        pausedColumnCollapsed: false,
+        layoutMode: 'lanes',
+      },
+    });
+    expect(migrated.preferences.layoutMode).toBe('hybrid');
+  });
+
+  it('isolates layoutMode, showRecommendations, and uiZoomPercent independently per device profile', () => {
+    const storageMap = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        },
+      },
+    });
+
+    expect(resolveDeviceProfile({ isNative: true, viewportWidth: 1200 })).toBe('mobile');
+    expect(resolveDeviceProfile({ isNative: false, viewportWidth: 412 })).toBe('mobile');
+    expect(resolveDeviceProfile({ isNative: false, viewportWidth: 1280 })).toBe('desktop');
+
+    // Seed a legacy mode in mobile storage -> automatically migrates to 'hybrid'
+    storageMap.set(
+      `${DEVICE_PREFS_STORAGE_KEY_PREFIX}mobile`,
+      JSON.stringify({ layoutMode: 'lanes', showRecommendations: false, uiZoomPercent: 90 })
+    );
+    const mobileRead = readDevicePreferences('mobile');
+    expect(mobileRead).toEqual({
+      layoutMode: 'hybrid',
+      showRecommendations: false,
+      uiZoomPercent: 90,
+    });
+
+    // Save desktop preferences independently
+    writeDevicePreferences('desktop', {
+      layoutMode: 'covers',
+      showRecommendations: true,
+      uiZoomPercent: 120,
+    });
+
+    // Verify neither device overwrites the other
+    expect(readDevicePreferences('desktop')).toEqual({
+      layoutMode: 'covers',
+      showRecommendations: true,
+      uiZoomPercent: 120,
+    });
+    expect(readDevicePreferences('mobile')).toEqual({
+      layoutMode: 'hybrid',
+      showRecommendations: false,
+      uiZoomPercent: 90,
+    });
   });
 });

@@ -1,6 +1,4 @@
 import {
-  ArrowDown,
-  ArrowUp,
   Eye,
   MoreHorizontal,
   Pencil,
@@ -18,8 +16,6 @@ import { RatingSelector } from './RatingControl';
 
 interface QuickMoveMenuProps {
   currentStatus: GameStatus;
-  canMoveUp: boolean;
-  canMoveDown: boolean;
   ratingSystem?: RatingSystem;
   sentiment: Sentiment;
   starRating?: number | null;
@@ -36,15 +32,12 @@ interface QuickMoveMenuProps {
   anchorElRef?: React.RefObject<HTMLElement | null>;
   anchorPoint?: { x: number; y: number } | null;
   onMoveStatus: (status: GameStatus) => void;
-  onMoveStep: (direction: 'up' | 'down') => void;
   onEdit: () => void;
   onDelete: () => void;
 }
 
 export function QuickMoveMenu({
   currentStatus,
-  canMoveUp,
-  canMoveDown,
   ratingSystem = 'reactions',
   sentiment,
   starRating = null,
@@ -61,7 +54,6 @@ export function QuickMoveMenu({
   anchorElRef,
   anchorPoint,
   onMoveStatus,
-  onMoveStep,
   onEdit,
   onDelete,
 }: QuickMoveMenuProps) {
@@ -88,7 +80,10 @@ export function QuickMoveMenu({
 
     function updatePosition() {
       const menuWidth = 204;
-      const estimatedHeight = 344;
+      const estimatedHeight = menuRef.current?.offsetHeight || 276;
+
+      const vpWidth = document.documentElement.clientWidth || window.innerWidth;
+      const vpHeight = document.documentElement.clientHeight || window.innerHeight;
 
       const btnRect = buttonRef.current?.getBoundingClientRect();
       const buttonVisible = Boolean(btnRect && (btnRect.width > 0 || btnRect.height > 0));
@@ -98,25 +93,25 @@ export function QuickMoveMenu({
 
       if (buttonVisible && btnRect) {
         left = Math.min(
-          window.innerWidth - menuWidth - 8,
+          vpWidth - menuWidth - 8,
           Math.max(8, btnRect.right - menuWidth)
         );
-        const fitsBelow = btnRect.bottom + 4 + estimatedHeight <= window.innerHeight - 8;
+        const fitsBelow = btnRect.bottom + 4 + estimatedHeight <= vpHeight - 8;
         top = fitsBelow
           ? btnRect.bottom + 4
           : Math.max(8, btnRect.top - estimatedHeight - 4);
       } else {
         const rowRect = anchorElRef?.current?.getBoundingClientRect();
         const anchorX =
-          anchorPoint?.x ?? (rowRect ? rowRect.right - menuWidth / 2 : window.innerWidth / 2);
+          anchorPoint?.x ?? (rowRect ? rowRect.right - menuWidth / 2 : vpWidth / 2);
         left = Math.min(
-          window.innerWidth - menuWidth - 12,
+          vpWidth - menuWidth - 12,
           Math.max(12, anchorX - menuWidth / 2)
         );
 
         const bottomEdge = rowRect ? rowRect.bottom : anchorPoint?.y ?? 100;
         const topEdge = rowRect ? rowRect.top : anchorPoint?.y ?? 100;
-        const fitsBelow = bottomEdge + 4 + estimatedHeight <= window.innerHeight - 16;
+        const fitsBelow = bottomEdge + 4 + estimatedHeight <= vpHeight - 16;
         top = fitsBelow ? bottomEdge + 4 : Math.max(12, topEdge - estimatedHeight - 4);
       }
 
@@ -265,36 +260,6 @@ export function QuickMoveMenu({
                 <span className="truncate">{status.label}</span>
               </button>
             ))}
-
-            <div className="my-1 border-t border-white/[0.08]" />
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!canMoveUp}
-              onClick={() => {
-                if (!canMoveUp) return;
-                onMoveStep('up');
-                setOpen(false);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-slate-200 hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-35 transition-colors"
-            >
-              <ArrowUp className="w-3.5 h-3.5 text-[#00F0FF]" />
-              <span>Move Up</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!canMoveDown}
-              onClick={() => {
-                if (!canMoveDown) return;
-                onMoveStep('down');
-                setOpen(false);
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-slate-200 hover:bg-white/[0.08] disabled:pointer-events-none disabled:opacity-35 transition-colors"
-            >
-              <ArrowDown className="w-3.5 h-3.5 text-[#FF9F43]" />
-              <span>Move Down</span>
-            </button>
 
             <div className="my-1 border-t border-white/[0.08]" />
             <button

@@ -29,9 +29,15 @@ import { sortGamesForCategory, useLibrary } from './hooks/useLibrary';
 import { resolveBackNavigationAction, type BackNavigationAction } from './utils/backNavigation';
 import {
   DEFAULT_UI_ZOOM,
-  applyDesktopUiZoom,
+  applyUiScale,
+  hasStoredDevicePreferences,
   matchesNumericRatingFilter,
+  readDevicePreferences,
+  resolveDeviceProfile,
   stepUiZoomPercent,
+  writeDevicePreferences,
+  type DeviceProfile,
+  type DeviceScopedPreferences,
   type NumericRatingFilter,
 } from './utils/preferences';
 
@@ -79,20 +85,16 @@ export function App() {
     setStarRating,
     setScoreRating,
     moveGameToStatus,
-    moveGameStep,
     commitReorderedGames,
     togglePausedCollapsed,
     dismissRecommendation,
     resetDismissedRecommendations,
     setCategorySort,
-    setLayoutMode,
     setRatingSystem,
     toggleCategoryVisibility,
     setAutoHideEmptyCategories,
-    setShowRecommendations,
     setRightPanelOpen,
     toggleRightPanelOpen,
-    setUiZoomPercent,
     clearSampleData,
     restoreSampleData,
     importLibraryJson,
@@ -102,13 +104,77 @@ export function App() {
     user?.uid ?? null
   );
 
-  const layoutMode = library.preferences.layoutMode ?? 'hybrid';
+  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile>(() =>
+    resolveDeviceProfile()
+  );
+  const [devicePrefs, setDevicePrefs] = useState<DeviceScopedPreferences>(() =>
+    readDevicePreferences(resolveDeviceProfile())
+  );
+  const seededDevicePrefsRef = useRef(false);
+
+  const updateDevicePrefs = useCallback(
+    (updater: (prev: DeviceScopedPreferences) => DeviceScopedPreferences) => {
+      setDevicePrefs((prev) => {
+        const next = updater(prev);
+        return writeDevicePreferences(deviceProfile, next);
+      });
+    },
+    [deviceProfile]
+  );
+
+  const setLayoutMode = useCallback(
+    (nextMode: DeviceScopedPreferences['layoutMode']) => {
+      updateDevicePrefs((prev) => ({ ...prev, layoutMode: nextMode }));
+    },
+    [updateDevicePrefs]
+  );
+
+  const setShowRecommendations = useCallback(
+    (nextShow: boolean) => {
+      updateDevicePrefs((prev) => ({ ...prev, showRecommendations: nextShow }));
+    },
+    [updateDevicePrefs]
+  );
+
+  const setUiZoomPercent = useCallback(
+    (nextPercent: number) => {
+      updateDevicePrefs((prev) => ({ ...prev, uiZoomPercent: nextPercent }));
+    },
+    [updateDevicePrefs]
+  );
+
+  // One-time seed from legacy shared library preferences if this device has never saved its own profile
+  useEffect(() => {
+    if (loading || seededDevicePrefsRef.current) return;
+    seededDevicePrefsRef.current = true;
+    if (!hasStoredDevicePreferences(deviceProfile)) {
+      const seeded = readDevicePreferences(deviceProfile, library.preferences);
+      setDevicePrefs(writeDevicePreferences(deviceProfile, seeded));
+    }
+  }, [loading, deviceProfile, library.preferences]);
+
+  // Reload per-device profile cleanly if the viewport crosses between mobile and desktop on web
+  useEffect(() => {
+    if (isNativeCapacitorApp()) return;
+    const handleResize = () => {
+      const nextProfile = resolveDeviceProfile();
+      setDeviceProfile((prev) => {
+        if (prev === nextProfile) return prev;
+        setDevicePrefs(readDevicePreferences(nextProfile, library.preferences));
+        return nextProfile;
+      });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [library.preferences]);
+
+  const layoutMode = devicePrefs.layoutMode;
   const ratingSystem = library.preferences.ratingSystem ?? 'reactions';
   const hiddenCategories = library.preferences.hiddenCategories ?? [];
   const autoHideEmptyCategories = Boolean(library.preferences.autoHideEmptyCategories);
-  const showRecommendations = library.preferences.showRecommendations !== false;
+  const showRecommendations = devicePrefs.showRecommendations;
   const rightPanelOpen = library.preferences.rightPanelOpen !== false;
-  const uiZoomPercent = library.preferences.uiZoomPercent ?? DEFAULT_UI_ZOOM;
+  const uiZoomPercent = devicePrefs.uiZoomPercent;
 
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
     if (isNativeCapacitorApp()) return false;
@@ -131,9 +197,9 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const result = applyDesktopUiZoom(uiZoomPercent, isDesktopViewport);
+    const result = applyUiScale(uiZoomPercent);
     setCssZoomFactor(result.cssZoomFactor);
-  }, [uiZoomPercent, isDesktopViewport]);
+  }, [uiZoomPercent]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedPlatforms, setSelectedPlatforms] = useState<PlatformKey[]>([]);
@@ -619,8 +685,10 @@ export function App() {
   return (
     <div
       style={
-        cssZoomFactor !== 1 && isDesktopViewport
-          ? { height: `${Math.round(10000 / cssZoomFactor) / 100}vh` }
+        cssZoomFactor !== 1
+          ? isDesktopViewport
+            ? { height: `${Math.round(10000 / cssZoomFactor) / 100}vh` }
+            : { minHeight: `${Math.round(10000 / cssZoomFactor) / 100}vh` }
           : undefined
       }
       className="min-h-screen lg:h-screen lg:overflow-hidden vice-backdrop flex flex-col"
@@ -813,7 +881,6 @@ export function App() {
                 onSetScoreRating={setScoreRating}
                 onTogglePlatinum={togglePlatinum}
                 onMoveStatus={moveGameToStatus}
-                onMoveStep={moveGameStep}
                 onDeleteGame={deleteGame}
                 onOpenSettings={() => setSettingsModalOpen(true)}
                 onOpenAddModal={() => setAddModalOpen(true)}

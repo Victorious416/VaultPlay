@@ -39,7 +39,7 @@ export function GameCoverArt({
 
   return (
     <div
-      className={`relative aspect-[3/4] overflow-hidden bg-[#0E121B] select-none ${className}`}
+      className={`relative aspect-[3/4] overflow-hidden bg-[#0E121B] select-none [-webkit-user-select:none] [-webkit-touch-callout:none] ${className}`}
     >
       <img
         src={activeSrc}
@@ -49,7 +49,7 @@ export function GameCoverArt({
         onError={() => {
           setStageIndex((prev) => (prev + 1 < candidates.length ? prev + 1 : prev));
         }}
-        className={`h-full w-full object-cover ${imgClassName}`}
+        className={`h-full w-full object-cover select-none [-webkit-user-select:none] [-webkit-touch-callout:none] ${imgClassName}`}
       />
     </div>
   );

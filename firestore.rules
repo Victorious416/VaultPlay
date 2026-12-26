@@ -26,7 +26,7 @@ rules_version = '2';
 //       - categorySorts: map (optional, max 20 entries)
 //       - recommendedCollapsed: bool (optional)
 //       - dismissedRecommendationIds: list (optional, max 2000 items)
-//       - layoutMode: string (optional, 'hybrid' | 'covers' | 'lanes')
+//       - layoutMode: string (optional, 'hybrid' | 'covers')
 //       - ratingSystem: string (optional, 'reactions' | 'stars' | 'ten_point')
 //       - hiddenCategories: list (optional, max 20 items)
 //       - autoHideEmptyCategories: bool (optional)

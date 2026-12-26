@@ -1,8 +1,11 @@
+import { normalizeLayoutMode } from '../../shared/librarySanitizer';
 import {
   GAME_STATUSES,
   type GameItem,
   type GameStatus,
+  type LayoutMode,
   type RatingSystem,
+  type UserPreferences,
 } from '../../shared/types';
 import { isNativeCapacitorApp } from '../api/client';
 
@@ -10,6 +13,16 @@ export const MIN_UI_ZOOM = 70;
 export const MAX_UI_ZOOM = 150;
 export const UI_ZOOM_STEP = 10;
 export const DEFAULT_UI_ZOOM = 100;
+
+export type DeviceProfile = 'mobile' | 'desktop';
+
+export const DEVICE_PREFS_STORAGE_KEY_PREFIX = 'vaultplay_device_prefs_v1_';
+
+export interface DeviceScopedPreferences {
+  layoutMode: LayoutMode;
+  showRecommendations: boolean;
+  uiZoomPercent: number;
+}
 
 export type NumericRatingFilter =
   | 'all'
@@ -45,28 +58,134 @@ export function stepUiZoomPercent(current: number, deltaSteps: -1 | 1): number {
 }
 
 /**
- * Applies desktop UI zoom via Electron's `webFrame.setZoomFactor` when running in Electron,
- * or falls back to CSS `zoom` on wide web viewports. Always stays at 100% on mobile/Android.
+ * Classifies the current runtime as `'mobile'` (native Capacitor or narrow viewport)
+ * or `'desktop'` so per-device UI preferences stay isolated.
  */
-export function applyDesktopUiZoom(
-  percent: number,
-  isDesktopViewport: boolean
-): { cssZoomFactor: number } {
+export function resolveDeviceProfile(opts: {
+  isNative?: boolean;
+  viewportWidth?: number;
+} = {}): DeviceProfile {
+  const isNative = opts.isNative ?? isNativeCapacitorApp();
+  if (isNative) return 'mobile';
+  const width =
+    opts.viewportWidth ??
+    (typeof window !== 'undefined' ? window.innerWidth : 1280);
+  return width < 768 ? 'mobile' : 'desktop';
+}
+
+export function getDevicePrefsStorageKey(profile: DeviceProfile): string {
+  return `${DEVICE_PREFS_STORAGE_KEY_PREFIX}${profile}`;
+}
+
+export function hasStoredDevicePreferences(profile: DeviceProfile): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(getDevicePrefsStorageKey(profile)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reads per-device UI preferences (`layoutMode`, `showRecommendations`, `uiZoomPercent`)
+ * from localStorage, migrating any legacy `"lanes"` value cleanly to `"hybrid"`.
+ */
+export function readDevicePreferences(
+  profile: DeviceProfile,
+  legacyFallback?: Partial<UserPreferences>
+): DeviceScopedPreferences {
+  const defaultPrefs: DeviceScopedPreferences = {
+    layoutMode: normalizeLayoutMode(legacyFallback?.layoutMode),
+    showRecommendations:
+      typeof legacyFallback?.showRecommendations === 'boolean'
+        ? legacyFallback.showRecommendations
+        : true,
+    uiZoomPercent:
+      profile === 'desktop'
+        ? clampUiZoomPercent(legacyFallback?.uiZoomPercent ?? DEFAULT_UI_ZOOM)
+        : DEFAULT_UI_ZOOM,
+  };
+
+  if (typeof window === 'undefined') {
+    return defaultPrefs;
+  }
+
+  try {
+    const raw = window.localStorage.getItem(getDevicePrefsStorageKey(profile));
+    if (!raw) return defaultPrefs;
+
+    const parsed = JSON.parse(raw) as Partial<DeviceScopedPreferences> | null;
+    if (!parsed || typeof parsed !== 'object') {
+      return defaultPrefs;
+    }
+
+    const migratedLayout = normalizeLayoutMode(parsed.layoutMode);
+    const normalized: DeviceScopedPreferences = {
+      layoutMode: migratedLayout,
+      showRecommendations:
+        typeof parsed.showRecommendations === 'boolean'
+          ? parsed.showRecommendations
+          : defaultPrefs.showRecommendations,
+      uiZoomPercent: clampUiZoomPercent(parsed.uiZoomPercent ?? defaultPrefs.uiZoomPercent),
+    };
+
+    // Persist migrated layoutMode automatically if a legacy value was stored
+    if (typeof parsed.layoutMode === 'string' && parsed.layoutMode !== migratedLayout) {
+      window.localStorage.setItem(
+        getDevicePrefsStorageKey(profile),
+        JSON.stringify(normalized)
+      );
+    }
+
+    return normalized;
+  } catch {
+    return defaultPrefs;
+  }
+}
+
+export function writeDevicePreferences(
+  profile: DeviceProfile,
+  next: DeviceScopedPreferences
+): DeviceScopedPreferences {
+  const normalized: DeviceScopedPreferences = {
+    layoutMode: normalizeLayoutMode(next.layoutMode),
+    showRecommendations: Boolean(next.showRecommendations),
+    uiZoomPercent: clampUiZoomPercent(next.uiZoomPercent),
+  };
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        getDevicePrefsStorageKey(profile),
+        JSON.stringify(normalized)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  return normalized;
+}
+
+/**
+ * Applies UI scale via Electron's `webFrame.setZoomFactor` when running in Electron,
+ * or CSS `zoom` on both web browsers and mobile/Capacitor WebViews.
+ */
+export function applyUiScale(percent: number): { cssZoomFactor: number } {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return { cssZoomFactor: 1 };
   }
 
   const clamped = clampUiZoomPercent(percent);
   const factor = clamped / 100;
-  const shouldZoom = !isNativeCapacitorApp() && isDesktopViewport;
 
   if (window.vaultplayDesktop?.setZoomFactor) {
-    window.vaultplayDesktop.setZoomFactor(shouldZoom ? factor : 1);
+    window.vaultplayDesktop.setZoomFactor(factor);
     document.documentElement.style.zoom = '';
     return { cssZoomFactor: 1 };
   }
 
-  if (shouldZoom && clamped !== DEFAULT_UI_ZOOM) {
+  if (clamped !== DEFAULT_UI_ZOOM) {
     document.documentElement.style.zoom = String(factor);
     return { cssZoomFactor: factor };
   }
@@ -74,6 +193,11 @@ export function applyDesktopUiZoom(
   document.documentElement.style.zoom = '';
   return { cssZoomFactor: 1 };
 }
+
+export const applyDesktopUiZoom = (
+  percent: number,
+  _isDesktopViewport?: boolean
+): { cssZoomFactor: number } => applyUiScale(percent);
 
 /**
  * Returns the ordered list of category statuses to display after applying

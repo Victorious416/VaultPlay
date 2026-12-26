@@ -419,12 +419,17 @@ export function SettingsModal({
               <h3 className="text-sm font-semibold text-white">Display, Layout &amp; Ratings</h3>
             </div>
 
-            {/* Layout Mode */}
+            {/* Layout Mode (scoped independently per device) */}
             <div className="space-y-1.5">
-              <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Layout Mode
-              </label>
-              <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0B0716] p-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Layout Mode
+                </label>
+                <span className="rounded-md bg-white/[0.05] px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                  This device
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0B0716] p-1">
                 {LAYOUT_MODES.map((opt) => {
                   const active = layoutMode === opt.key;
                   return (
@@ -482,55 +487,56 @@ export function SettingsModal({
               </p>
             </div>
 
-            {/* Desktop-only UI Zoom */}
-            {!isNative && (
-              <div className="hidden lg:flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0B0716]/70 px-3.5 py-2.5">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <ZoomIn className="w-3.5 h-3.5 text-[#00F0FF]" />
-                    <span>UI Zoom</span>
-                  </div>
-                  <p className="text-[10.5px] text-slate-400">
-                    Shortcuts: <kbd className="rounded bg-white/[0.08] px-1">Ctrl</kbd>+
+            {/* Card & Layout Size Resizer (Desktop + Mobile, saved per device) */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0B0716]/70 px-3.5 py-2.5">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                  <ZoomIn className="w-3.5 h-3.5 text-[#00F0FF]" />
+                  <span>Card &amp; Layout Size</span>
+                </div>
+                <p className="text-[10.5px] text-slate-400">
+                  <span className="hidden lg:inline">
+                    This device &middot; Shortcuts: <kbd className="rounded bg-white/[0.08] px-1">Ctrl</kbd>+
                     <kbd className="rounded bg-white/[0.08] px-1">-</kbd> /{' '}
                     <kbd className="rounded bg-white/[0.08] px-1">=</kbd> /{' '}
                     <kbd className="rounded bg-white/[0.08] px-1">0</kbd>
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-label="Zoom out"
-                    disabled={uiZoomPercent <= MIN_UI_ZOOM}
-                    onClick={() => onChangeUiZoomPercent(stepUiZoomPercent(uiZoomPercent, -1))}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.05] text-slate-200 hover:bg-white/[0.12] disabled:opacity-40 transition-colors"
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="min-w-[46px] text-center text-xs font-bold tabular-nums text-[#9CF7FF]">
-                    {uiZoomPercent}%
                   </span>
-                  <button
-                    type="button"
-                    aria-label="Zoom in"
-                    disabled={uiZoomPercent >= MAX_UI_ZOOM}
-                    onClick={() => onChangeUiZoomPercent(stepUiZoomPercent(uiZoomPercent, 1))}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.05] text-slate-200 hover:bg-white/[0.12] disabled:opacity-40 transition-colors"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={uiZoomPercent === DEFAULT_UI_ZOOM}
-                    onClick={() => onChangeUiZoomPercent(DEFAULT_UI_ZOOM)}
-                    className="ml-1 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-white/[0.12] disabled:opacity-40 transition-colors"
-                  >
-                    Reset
-                  </button>
-                </div>
+                  <span className="lg:hidden">Saved independently on this device</span>
+                </p>
               </div>
-            )}
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Decrease card and layout size"
+                  disabled={uiZoomPercent <= MIN_UI_ZOOM}
+                  onClick={() => onChangeUiZoomPercent(stepUiZoomPercent(uiZoomPercent, -1))}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.05] text-slate-200 hover:bg-white/[0.12] disabled:opacity-40 transition-colors"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <span className="min-w-[46px] text-center text-xs font-bold tabular-nums text-[#9CF7FF]">
+                  {uiZoomPercent}%
+                </span>
+                <button
+                  type="button"
+                  aria-label="Increase card and layout size"
+                  disabled={uiZoomPercent >= MAX_UI_ZOOM}
+                  onClick={() => onChangeUiZoomPercent(stepUiZoomPercent(uiZoomPercent, 1))}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.05] text-slate-200 hover:bg-white/[0.12] disabled:opacity-40 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={uiZoomPercent === DEFAULT_UI_ZOOM}
+                  onClick={() => onChangeUiZoomPercent(DEFAULT_UI_ZOOM)}
+                  className="ml-1 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-white/[0.12] disabled:opacity-40 transition-colors"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
           </section>
 
           {/* Category & Section Visibility Section */}
@@ -578,7 +584,7 @@ export function SettingsModal({
                 <div>
                   <div className="text-xs font-semibold text-white">Auto-hide empty categories</div>
                   <div className="text-[10.5px] text-slate-400">
-                    Automatically collapse lanes with 0 visible games (restored while dragging).
+                    Automatically collapse categories with 0 visible games (restored while dragging).
                   </div>
                 </div>
                 <input
@@ -595,7 +601,7 @@ export function SettingsModal({
                     Show Recommendations Spotlight
                   </div>
                   <div className="text-[10.5px] text-slate-400">
-                    Display the rotating IGDB discovery card above your game lists.
+                    Display the rotating IGDB discovery card above your game lists (saved per device).
                   </div>
                 </div>
                 <input

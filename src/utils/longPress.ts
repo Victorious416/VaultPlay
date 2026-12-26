@@ -1,5 +1,9 @@
 export const ROW_LONG_PRESS_MS = 475;
 export const ROW_LONG_PRESS_MOVE_TOLERANCE_PX = 9;
+export const MOBILE_TOUCH_DRAG_ACTIVATION = {
+  delay: 220,
+  tolerance: 8,
+} as const;
 
 /**
  * Returns true when touch movement exceeds the allowed jitter radius during a long-press,

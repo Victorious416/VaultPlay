@@ -3,6 +3,7 @@ import {
   DragOverlay,
   KeyboardSensor,
   MouseSensor,
+  TouchSensor,
   closestCorners,
   pointerWithin,
   useSensor,
@@ -25,6 +26,7 @@ import {
 } from '../../shared/types';
 import { isNativeCapacitorApp } from '../api/client';
 import { moveOrReorderGames, sortGamesForCategory } from '../hooks/useLibrary';
+import { MOBILE_TOUCH_DRAG_ACTIVATION } from '../utils/longPress';
 import { getVisibleCategoryStatuses } from '../utils/preferences';
 import { KanbanColumn } from './KanbanColumn';
 import { KanbanGameCard } from './KanbanGameCard';
@@ -52,7 +54,6 @@ interface KanbanBoardProps {
   onSetScoreRating?: (gameId: string, score: number | null) => void;
   onTogglePlatinum: (gameId: string) => void;
   onMoveStatus: (gameId: string, status: GameStatus) => void;
-  onMoveStep: (gameId: string, direction: 'up' | 'down') => void;
   onDeleteGame: (gameId: string) => void;
   onOpenSettings?: () => void;
   onOpenAddModal?: () => void;
@@ -87,7 +88,6 @@ export function KanbanBoard({
   onSetScoreRating,
   onTogglePlatinum,
   onMoveStatus,
-  onMoveStep,
   onDeleteGame,
   onOpenSettings,
   onOpenAddModal,
@@ -96,7 +96,7 @@ export function KanbanBoard({
   const [dragStartStatus, setDragStartStatus] = useState<GameStatus | null>(null);
   const [draftGames, setDraftGames] = useState<GameItem[] | null>(null);
   const [activeOverStatus, setActiveOverStatus] = useState<GameStatus | null>(null);
-  const [isMobileDragDisabled, setIsMobileDragDisabled] = useState<boolean>(() => {
+  const [isMobileView, setIsMobileView] = useState<boolean>(() => {
     if (isNativeCapacitorApp()) return true;
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     return window.matchMedia('(max-width: 639px)').matches;
@@ -104,12 +104,12 @@ export function KanbanBoard({
 
   useEffect(() => {
     if (isNativeCapacitorApp()) {
-      setIsMobileDragDisabled(true);
+      setIsMobileView(true);
       return;
     }
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 639px)');
-    const handleChange = () => setIsMobileDragDisabled(mq.matches);
+    const handleChange = () => setIsMobileView(mq.matches);
     handleChange();
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
@@ -119,6 +119,12 @@ export function KanbanBoard({
     useSensor(MouseSensor, {
       activationConstraint: {
         distance: 6,
+      },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: {
+        delay: MOBILE_TOUCH_DRAG_ACTIVATION.delay,
+        tolerance: MOBILE_TOUCH_DRAG_ACTIVATION.tolerance,
       },
     }),
     useSensor(KeyboardSensor, {
@@ -286,7 +292,7 @@ export function KanbanBoard({
 
   return (
     <DndContext
-      sensors={isMobileDragDisabled ? [] : sensors}
+      sensors={sensors}
       collisionDetection={customCollisionDetection}
       onDragStart={handleDragStart}
       onDragOver={handleDragOver}
@@ -344,10 +350,9 @@ export function KanbanBoard({
                 label={statusMeta.label}
                 accent={statusMeta.accent}
                 games={visibleInColumn}
-                orderedIdsInStatus={allInColumn.map((g) => g.id)}
                 layoutMode={layoutMode}
                 ratingSystem={ratingSystem}
-                dragDisabled={isMobileDragDisabled}
+                isMobileView={isMobileView}
                 selectedGameId={selectedGameId}
                 sortMode={sortMode}
                 isPausedColumn={isPaused}
@@ -363,7 +368,6 @@ export function KanbanBoard({
                 onSetScoreRating={onSetScoreRating}
                 onTogglePlatinum={onTogglePlatinum}
                 onMoveStatus={onMoveStatus}
-                onMoveStep={onMoveStep}
                 onDeleteGame={onDeleteGame}
               />
             );
@@ -373,18 +377,16 @@ export function KanbanBoard({
 
       <DragOverlay dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }}>
         {activeGame ? (
-          <div className={layoutMode === 'covers' ? 'w-[140px]' : 'w-[min(740px,88vw)]'}>
+          <div className={layoutMode === 'covers' ? 'w-[104px] sm:w-[140px]' : 'w-[min(740px,88vw)]'}>
             <KanbanGameCard
               game={activeGame}
               layoutMode={layoutMode}
               ratingSystem={ratingSystem}
-              canMoveUp={false}
-              canMoveDown={false}
+              isMobileView={isMobileView}
               isOverlay
               onSelect={() => {}}
               onToggleSentiment={() => {}}
               onMoveStatus={() => {}}
-              onMoveStep={() => {}}
               onDelete={() => {}}
             />
           </div>
