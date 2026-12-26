@@ -217,6 +217,7 @@ export function RatingSelector({
         }`}
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         {[1, 2, 3, 4, 5].map((star) => {
           const filled = star <= activeValue;
@@ -265,6 +266,7 @@ export function RatingSelector({
         }}
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
         className="h-5 rounded-md border border-transparent bg-transparent px-1 text-[11px] font-bold text-[#9CF7FF] [color-scheme:dark] focus:outline-none focus:ring-1 focus:ring-[#00F0FF] cursor-pointer"
       >
         <option value="" className="bg-[#120C21] text-slate-400">
@@ -284,6 +286,7 @@ export function RatingSelector({
       className={`grid grid-cols-5 gap-1 ${variant === 'menu' ? 'px-1 pb-1' : 'max-w-[230px]'}`}
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
     >
       {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((score) => {
         const isActive = activeScore === score;

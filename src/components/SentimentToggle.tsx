@@ -43,6 +43,7 @@ export function SentimentToggle({
       className="inline-flex items-center gap-0.5"
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
     >
       {ITEMS.map(({ value, label, activeClass, Icon }) => {
         const isActive = sentiment === value;

@@ -377,7 +377,7 @@ export function KanbanBoard({
 
       <DragOverlay dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }}>
         {activeGame ? (
-          <div className={layoutMode === 'covers' ? 'w-[104px] sm:w-[140px]' : 'w-[min(740px,88vw)]'}>
+          <div className={layoutMode === 'covers' ? 'w-[104px] sm:w-[140px]' : 'w-full'}>
             <KanbanGameCard
               game={activeGame}
               layoutMode={layoutMode}

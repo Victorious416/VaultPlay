@@ -160,6 +160,7 @@ export function QuickMoveMenu({
       className="relative shrink-0"
       onClick={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
     >
       <button
         ref={buttonRef}
