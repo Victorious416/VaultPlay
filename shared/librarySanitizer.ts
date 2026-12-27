@@ -19,8 +19,13 @@ const VALID_PLATFORMS = new Set<PlatformKey>(PLATFORMS.map((p) => p.key));
 const VALID_SORT_MODES = new Set<CategorySortMode>(CATEGORY_SORT_OPTIONS.map((o) => o.key));
 const VALID_RATING_SYSTEMS = new Set<RatingSystem>(RATING_SYSTEMS.map((r) => r.key));
 
+export const MIN_UI_ZOOM = 70;
+export const MAX_UI_ZOOM = 150;
+export const UI_ZOOM_STEP = 10;
+export const DEFAULT_UI_ZOOM = 100;
+
 /**
- * Normalizes any saved layout mode value. Migrates legacy modes (e.g. removed modes)
+ * Normalizes any saved layout mode value. Migrates legacy/removed modes
  * cleanly to `'hybrid'`.
  */
 export function normalizeLayoutMode(input: unknown): LayoutMode {
@@ -40,9 +45,9 @@ export function sanitizeScoreRating(input: unknown): number | undefined {
 }
 
 export function sanitizeUiZoomPercent(input: unknown): number {
-  if (typeof input !== 'number' || !Number.isFinite(input)) return 100;
-  const snapped = Math.round(input / 10) * 10;
-  return Math.min(150, Math.max(70, snapped));
+  if (typeof input !== 'number' || !Number.isFinite(input)) return DEFAULT_UI_ZOOM;
+  const snapped = Math.round(input / UI_ZOOM_STEP) * UI_ZOOM_STEP;
+  return Math.min(MAX_UI_ZOOM, Math.max(MIN_UI_ZOOM, snapped));
 }
 
 export function createEmptyLibraryState(): LibraryState {

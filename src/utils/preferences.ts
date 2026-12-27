@@ -1,4 +1,12 @@
-import { normalizeLayoutMode } from '../../shared/librarySanitizer';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  DEFAULT_UI_ZOOM,
+  MAX_UI_ZOOM,
+  MIN_UI_ZOOM,
+  UI_ZOOM_STEP,
+  normalizeLayoutMode,
+  sanitizeUiZoomPercent,
+} from '../../shared/librarySanitizer';
 import {
   GAME_STATUSES,
   type GameItem,
@@ -9,10 +17,14 @@ import {
 } from '../../shared/types';
 import { isNativeCapacitorApp } from '../api/client';
 
-export const MIN_UI_ZOOM = 70;
-export const MAX_UI_ZOOM = 150;
-export const UI_ZOOM_STEP = 10;
-export const DEFAULT_UI_ZOOM = 100;
+export {
+  DEFAULT_UI_ZOOM,
+  MAX_UI_ZOOM,
+  MIN_UI_ZOOM,
+  UI_ZOOM_STEP,
+  normalizeLayoutMode,
+  sanitizeUiZoomPercent,
+};
 
 export type DeviceProfile = 'mobile' | 'desktop';
 
@@ -23,6 +35,12 @@ export interface DeviceScopedPreferences {
   showRecommendations: boolean;
   uiZoomPercent: number;
 }
+
+export const DEFAULT_DEVICE_PREFERENCES: Readonly<DeviceScopedPreferences> = {
+  layoutMode: 'hybrid',
+  showRecommendations: true,
+  uiZoomPercent: DEFAULT_UI_ZOOM,
+};
 
 export type NumericRatingFilter =
   | 'all'
@@ -47,11 +65,7 @@ declare global {
   }
 }
 
-export function clampUiZoomPercent(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_UI_ZOOM;
-  const snapped = Math.round(value / UI_ZOOM_STEP) * UI_ZOOM_STEP;
-  return Math.min(MAX_UI_ZOOM, Math.max(MIN_UI_ZOOM, snapped));
-}
+export const clampUiZoomPercent = sanitizeUiZoomPercent;
 
 export function stepUiZoomPercent(current: number, deltaSteps: -1 | 1): number {
   return clampUiZoomPercent(current + deltaSteps * UI_ZOOM_STEP);
@@ -86,25 +100,63 @@ export function hasStoredDevicePreferences(profile: DeviceProfile): boolean {
   }
 }
 
-/**
- * Reads per-device UI preferences (`layoutMode`, `showRecommendations`, `uiZoomPercent`)
- * from localStorage, migrating any legacy `"lanes"` value cleanly to `"hybrid"`.
- */
-export function readDevicePreferences(
+export function getDefaultDevicePreferences(
   profile: DeviceProfile,
   legacyFallback?: Partial<UserPreferences>
 ): DeviceScopedPreferences {
-  const defaultPrefs: DeviceScopedPreferences = {
-    layoutMode: normalizeLayoutMode(legacyFallback?.layoutMode),
+  return {
+    layoutMode: normalizeLayoutMode(
+      legacyFallback?.layoutMode ?? DEFAULT_DEVICE_PREFERENCES.layoutMode
+    ),
     showRecommendations:
       typeof legacyFallback?.showRecommendations === 'boolean'
         ? legacyFallback.showRecommendations
-        : true,
+        : DEFAULT_DEVICE_PREFERENCES.showRecommendations,
     uiZoomPercent:
       profile === 'desktop'
         ? clampUiZoomPercent(legacyFallback?.uiZoomPercent ?? DEFAULT_UI_ZOOM)
         : DEFAULT_UI_ZOOM,
   };
+}
+
+/**
+ * Normalizes raw device preference data against per-device defaults and migrates
+ * any legacy/removed layout modes cleanly to `'hybrid'`.
+ */
+export function normalizeDevicePreferences(
+  raw: unknown,
+  profile: DeviceProfile,
+  legacyFallback?: Partial<UserPreferences>
+): DeviceScopedPreferences {
+  const defaults = getDefaultDevicePreferences(profile, legacyFallback);
+  if (!raw || typeof raw !== 'object') {
+    return defaults;
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const showRecommendations =
+    typeof obj.showRecommendations === 'boolean'
+      ? obj.showRecommendations
+      : typeof obj.showRecommendedSpotlight === 'boolean'
+        ? obj.showRecommendedSpotlight
+        : defaults.showRecommendations;
+
+  return {
+    layoutMode: normalizeLayoutMode(obj.layoutMode ?? defaults.layoutMode),
+    showRecommendations,
+    uiZoomPercent: clampUiZoomPercent(obj.uiZoomPercent ?? defaults.uiZoomPercent),
+  };
+}
+
+/**
+ * Reads per-device UI preferences (`layoutMode`, `showRecommendations`, `uiZoomPercent`)
+ * from localStorage, migrating any legacy/removed layout values cleanly to `'hybrid'`.
+ */
+export function readDevicePreferences(
+  profile: DeviceProfile,
+  legacyFallback?: Partial<UserPreferences>
+): DeviceScopedPreferences {
+  const defaultPrefs = getDefaultDevicePreferences(profile, legacyFallback);
 
   if (typeof window === 'undefined') {
     return defaultPrefs;
@@ -114,23 +166,18 @@ export function readDevicePreferences(
     const raw = window.localStorage.getItem(getDevicePrefsStorageKey(profile));
     if (!raw) return defaultPrefs;
 
-    const parsed = JSON.parse(raw) as Partial<DeviceScopedPreferences> | null;
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (!parsed || typeof parsed !== 'object') {
       return defaultPrefs;
     }
 
-    const migratedLayout = normalizeLayoutMode(parsed.layoutMode);
-    const normalized: DeviceScopedPreferences = {
-      layoutMode: migratedLayout,
-      showRecommendations:
-        typeof parsed.showRecommendations === 'boolean'
-          ? parsed.showRecommendations
-          : defaultPrefs.showRecommendations,
-      uiZoomPercent: clampUiZoomPercent(parsed.uiZoomPercent ?? defaultPrefs.uiZoomPercent),
-    };
+    const normalized = normalizeDevicePreferences(parsed, profile, legacyFallback);
 
     // Persist migrated layoutMode automatically if a legacy value was stored
-    if (typeof parsed.layoutMode === 'string' && parsed.layoutMode !== migratedLayout) {
+    if (
+      typeof parsed.layoutMode === 'string' &&
+      parsed.layoutMode !== normalized.layoutMode
+    ) {
       window.localStorage.setItem(
         getDevicePrefsStorageKey(profile),
         JSON.stringify(normalized)
@@ -147,11 +194,7 @@ export function writeDevicePreferences(
   profile: DeviceProfile,
   next: DeviceScopedPreferences
 ): DeviceScopedPreferences {
-  const normalized: DeviceScopedPreferences = {
-    layoutMode: normalizeLayoutMode(next.layoutMode),
-    showRecommendations: Boolean(next.showRecommendations),
-    uiZoomPercent: clampUiZoomPercent(next.uiZoomPercent),
-  };
+  const normalized = normalizeDevicePreferences(next, profile);
 
   if (typeof window !== 'undefined') {
     try {
@@ -165,6 +208,111 @@ export function writeDevicePreferences(
   }
 
   return normalized;
+}
+
+export function patchDevicePreferences(
+  profile: DeviceProfile,
+  patch: Partial<DeviceScopedPreferences>,
+  legacyFallback?: Partial<UserPreferences>
+): DeviceScopedPreferences {
+  const current = readDevicePreferences(profile, legacyFallback);
+  return writeDevicePreferences(profile, {
+    ...current,
+    ...patch,
+  });
+}
+
+export function seedDevicePreferencesIfUnset(
+  profile: DeviceProfile,
+  legacyFallback?: Partial<UserPreferences>
+): DeviceScopedPreferences | null {
+  if (hasStoredDevicePreferences(profile)) return null;
+  const defaults = getDefaultDevicePreferences(profile, legacyFallback);
+  return writeDevicePreferences(profile, defaults);
+}
+
+/**
+ * Manages device-scoped UI preferences (`layoutMode`, `showRecommendations`, `uiZoomPercent`)
+ * independently for desktop and mobile/Capacitor profiles, including one-time legacy seeding.
+ */
+export function useDevicePreferences(opts: {
+  ready: boolean;
+  legacyFallback?: Partial<UserPreferences>;
+}): {
+  deviceProfile: DeviceProfile;
+  devicePrefs: DeviceScopedPreferences;
+  setLayoutMode: (nextMode: LayoutMode) => void;
+  setShowRecommendations: (nextShow: boolean) => void;
+  setUiZoomPercent: (nextPercent: number) => void;
+} {
+  const { ready, legacyFallback } = opts;
+
+  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile>(() =>
+    resolveDeviceProfile()
+  );
+  const [devicePrefs, setDevicePrefs] = useState<DeviceScopedPreferences>(() =>
+    readDevicePreferences(resolveDeviceProfile())
+  );
+  const seededRef = useRef(false);
+
+  const updateDevicePrefs = useCallback(
+    (updater: (prev: DeviceScopedPreferences) => DeviceScopedPreferences) => {
+      setDevicePrefs((prev) => writeDevicePreferences(deviceProfile, updater(prev)));
+    },
+    [deviceProfile]
+  );
+
+  const setLayoutMode = useCallback(
+    (nextMode: LayoutMode) => {
+      updateDevicePrefs((prev) => ({ ...prev, layoutMode: nextMode }));
+    },
+    [updateDevicePrefs]
+  );
+
+  const setShowRecommendations = useCallback(
+    (nextShow: boolean) => {
+      updateDevicePrefs((prev) => ({ ...prev, showRecommendations: nextShow }));
+    },
+    [updateDevicePrefs]
+  );
+
+  const setUiZoomPercent = useCallback(
+    (nextPercent: number) => {
+      updateDevicePrefs((prev) => ({ ...prev, uiZoomPercent: nextPercent }));
+    },
+    [updateDevicePrefs]
+  );
+
+  useEffect(() => {
+    if (!ready || seededRef.current) return;
+    seededRef.current = true;
+    const seeded = seedDevicePreferencesIfUnset(deviceProfile, legacyFallback);
+    if (seeded) {
+      setDevicePrefs(seeded);
+    }
+  }, [ready, deviceProfile, legacyFallback]);
+
+  useEffect(() => {
+    if (isNativeCapacitorApp()) return;
+    const handleResize = () => {
+      const nextProfile = resolveDeviceProfile();
+      setDeviceProfile((prev) => {
+        if (prev === nextProfile) return prev;
+        setDevicePrefs(readDevicePreferences(nextProfile, legacyFallback));
+        return nextProfile;
+      });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [legacyFallback]);
+
+  return {
+    deviceProfile,
+    devicePrefs,
+    setLayoutMode,
+    setShowRecommendations,
+    setUiZoomPercent,
+  };
 }
 
 /**
@@ -193,11 +341,6 @@ export function applyUiScale(percent: number): { cssZoomFactor: number } {
   document.documentElement.style.zoom = '';
   return { cssZoomFactor: 1 };
 }
-
-export const applyDesktopUiZoom = (
-  percent: number,
-  _isDesktopViewport?: boolean
-): { cssZoomFactor: number } => applyUiScale(percent);
 
 /**
  * Returns the ordered list of category statuses to display after applying

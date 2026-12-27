@@ -10,14 +10,12 @@ import {
   sanitizeLibraryPayload,
   sanitizeScoreRating,
   sanitizeStarRating,
-  sanitizeUiZoomPercent,
 } from '../../shared/librarySanitizer';
 import { createSeedGames } from '../../shared/seedData';
 import {
   type CategorySortMode,
   type GameItem,
   type GameStatus,
-  type LayoutMode,
   type LibraryState,
   type PlatformKey,
   type RatingSystem,
@@ -182,59 +180,6 @@ export function moveOrReorderGames(
 
   const otherGames = remaining.filter((g) => g.status !== targetStatus);
   return normalizeOrders([...otherGames, ...reindexedTarget]);
-}
-
-/**
- * Pure helper to swap a game one position up or down inside its current status lane.
- * Gracefully no-ops at the top or bottom boundary and reports when an auto-sorted
- * lane switches back to manual order.
- */
-export function moveGameStepInCategory(
-  games: GameItem[],
-  gameId: string,
-  direction: 'up' | 'down',
-  categorySorts?: Partial<Record<GameStatus, CategorySortMode>>
-): {
-  games: GameItem[];
-  status: GameStatus | null;
-  switchedToManual: boolean;
-  changed: boolean;
-} {
-  const target = games.find((g) => g.id === gameId);
-  if (!target) {
-    return { games, status: null, switchedToManual: false, changed: false };
-  }
-
-  const activeSort = categorySorts?.[target.status] ?? 'manual';
-  const laneGames = sortGamesForCategory(
-    games.filter((g) => g.status === target.status),
-    activeSort
-  );
-  const idx = laneGames.findIndex((g) => g.id === gameId);
-  const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-
-  if (idx === -1 || swapIdx < 0 || swapIdx >= laneGames.length) {
-    return { games, status: target.status, switchedToManual: false, changed: false };
-  }
-
-  const nowIso = new Date().toISOString();
-  const nextLane = [...laneGames];
-  const movedGame = { ...nextLane[idx], updatedAt: nowIso };
-  nextLane[idx] = nextLane[swapIdx];
-  nextLane[swapIdx] = movedGame;
-
-  const reindexedLane = nextLane.map((game, index) => ({
-    ...game,
-    order: index,
-  }));
-  const otherGames = games.filter((g) => g.status !== target.status);
-
-  return {
-    games: normalizeOrders([...otherGames, ...reindexedLane]),
-    status: target.status,
-    switchedToManual: activeSort !== 'manual',
-    changed: true,
-  };
 }
 
 function readLocalStorageState(key = LOCAL_STORAGE_KEY): LibraryState | null {
@@ -1020,81 +965,6 @@ export function useLibrary(enabled = true, userUid: string | null = null) {
     [persistState]
   );
 
-  const moveGameStep = useCallback(
-    (gameId: string, direction: 'up' | 'down') => {
-      persistState((prev) => {
-        const res = moveGameStepInCategory(
-          prev.games,
-          gameId,
-          direction,
-          prev.preferences.categorySorts
-        );
-        if (!res.changed || !res.status) return prev;
-        return {
-          ...prev,
-          games: res.games,
-          preferences: res.switchedToManual
-            ? {
-                ...prev.preferences,
-                categorySorts: {
-                  ...prev.preferences.categorySorts,
-                  [res.status]: 'manual' as CategorySortMode,
-                },
-              }
-            : prev.preferences,
-        };
-      });
-    },
-    [persistState]
-  );
-
-  const moveGameBoundary = useCallback(
-    (gameId: string, boundary: 'top' | 'bottom') => {
-      persistState((prev) => {
-        const target = prev.games.find((g) => g.id === gameId);
-        if (!target) return prev;
-        const activeSort = prev.preferences.categorySorts?.[target.status] ?? 'manual';
-        const baseSorted = sortGamesForCategory(
-          prev.games.filter((g) => g.status === target.status),
-          activeSort
-        ).map((g, idx) => ({ ...g, order: idx }));
-        const workingGames = [
-          ...prev.games.filter((g) => g.status !== target.status),
-          ...baseSorted,
-        ];
-        const columnGames = baseSorted.filter((g) => g.id !== gameId);
-
-        const nextPreferences =
-          activeSort !== 'manual'
-            ? {
-                ...prev.preferences,
-                categorySorts: {
-                  ...prev.preferences.categorySorts,
-                  [target.status]: 'manual' as CategorySortMode,
-                },
-              }
-            : prev.preferences;
-
-        if (boundary === 'top') {
-          const first = columnGames[0];
-          return {
-            ...prev,
-            preferences: nextPreferences,
-            games: moveOrReorderGames(workingGames, gameId, target.status, first?.id ?? null, false),
-          };
-        }
-
-        const last = columnGames[columnGames.length - 1];
-        return {
-          ...prev,
-          preferences: nextPreferences,
-          games: moveOrReorderGames(workingGames, gameId, target.status, last?.id ?? null, true),
-        };
-      });
-    },
-    [persistState]
-  );
-
   const commitReorderedGames = useCallback(
     (nextGames: GameItem[]) => {
       persistState((prev) => ({
@@ -1111,16 +981,6 @@ export function useLibrary(enabled = true, userUid: string | null = null) {
       preferences: {
         ...prev.preferences,
         pausedColumnCollapsed: !prev.preferences.pausedColumnCollapsed,
-      },
-    }));
-  }, [persistState]);
-
-  const toggleRecommendedCollapsed = useCallback(() => {
-    persistState((prev) => ({
-      ...prev,
-      preferences: {
-        ...prev.preferences,
-        recommendedCollapsed: !prev.preferences.recommendedCollapsed,
       },
     }));
   }, [persistState]);
@@ -1163,19 +1023,6 @@ export function useLibrary(enabled = true, userUid: string | null = null) {
             ...prev.preferences.categorySorts,
             [status]: sortMode,
           },
-        },
-      }));
-    },
-    [persistState]
-  );
-
-  const setLayoutMode = useCallback(
-    (layoutMode: LayoutMode) => {
-      persistState((prev) => ({
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          layoutMode,
         },
       }));
     },
@@ -1229,19 +1076,6 @@ export function useLibrary(enabled = true, userUid: string | null = null) {
     [persistState]
   );
 
-  const setShowRecommendations = useCallback(
-    (showRecommendations: boolean) => {
-      persistState((prev) => ({
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          showRecommendations,
-        },
-      }));
-    },
-    [persistState]
-  );
-
   const setRightPanelOpen = useCallback(
     (rightPanelOpen: boolean) => {
       persistState((prev) => ({
@@ -1264,20 +1098,6 @@ export function useLibrary(enabled = true, userUid: string | null = null) {
       },
     }));
   }, [persistState]);
-
-  const setUiZoomPercent = useCallback(
-    (percent: number) => {
-      const sanitized = sanitizeUiZoomPercent(percent);
-      persistState((prev) => ({
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          uiZoomPercent: sanitized,
-        },
-      }));
-    },
-    [persistState]
-  );
 
   const clearSampleData = useCallback(async () => {
     cancelPendingSave();
@@ -1499,22 +1319,16 @@ export function useLibrary(enabled = true, userUid: string | null = null) {
     setStarRating,
     setScoreRating,
     moveGameToStatus,
-    moveGameStep,
-    moveGameBoundary,
     commitReorderedGames,
     togglePausedCollapsed,
-    toggleRecommendedCollapsed,
     dismissRecommendation,
     resetDismissedRecommendations,
     setCategorySort,
-    setLayoutMode,
     setRatingSystem,
     toggleCategoryVisibility,
     setAutoHideEmptyCategories,
-    setShowRecommendations,
     setRightPanelOpen,
     toggleRightPanelOpen,
-    setUiZoomPercent,
     clearSampleData,
     restoreSampleData,
     importLibraryJson,

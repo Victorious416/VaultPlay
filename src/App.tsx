@@ -30,14 +30,9 @@ import { resolveBackNavigationAction, type BackNavigationAction } from './utils/
 import {
   DEFAULT_UI_ZOOM,
   applyUiScale,
-  hasStoredDevicePreferences,
   matchesNumericRatingFilter,
-  readDevicePreferences,
-  resolveDeviceProfile,
   stepUiZoomPercent,
-  writeDevicePreferences,
-  type DeviceProfile,
-  type DeviceScopedPreferences,
+  useDevicePreferences,
   type NumericRatingFilter,
 } from './utils/preferences';
 
@@ -104,69 +99,15 @@ export function App() {
     user?.uid ?? null
   );
 
-  const [deviceProfile, setDeviceProfile] = useState<DeviceProfile>(() =>
-    resolveDeviceProfile()
-  );
-  const [devicePrefs, setDevicePrefs] = useState<DeviceScopedPreferences>(() =>
-    readDevicePreferences(resolveDeviceProfile())
-  );
-  const seededDevicePrefsRef = useRef(false);
-
-  const updateDevicePrefs = useCallback(
-    (updater: (prev: DeviceScopedPreferences) => DeviceScopedPreferences) => {
-      setDevicePrefs((prev) => {
-        const next = updater(prev);
-        return writeDevicePreferences(deviceProfile, next);
-      });
-    },
-    [deviceProfile]
-  );
-
-  const setLayoutMode = useCallback(
-    (nextMode: DeviceScopedPreferences['layoutMode']) => {
-      updateDevicePrefs((prev) => ({ ...prev, layoutMode: nextMode }));
-    },
-    [updateDevicePrefs]
-  );
-
-  const setShowRecommendations = useCallback(
-    (nextShow: boolean) => {
-      updateDevicePrefs((prev) => ({ ...prev, showRecommendations: nextShow }));
-    },
-    [updateDevicePrefs]
-  );
-
-  const setUiZoomPercent = useCallback(
-    (nextPercent: number) => {
-      updateDevicePrefs((prev) => ({ ...prev, uiZoomPercent: nextPercent }));
-    },
-    [updateDevicePrefs]
-  );
-
-  // One-time seed from legacy shared library preferences if this device has never saved its own profile
-  useEffect(() => {
-    if (loading || seededDevicePrefsRef.current) return;
-    seededDevicePrefsRef.current = true;
-    if (!hasStoredDevicePreferences(deviceProfile)) {
-      const seeded = readDevicePreferences(deviceProfile, library.preferences);
-      setDevicePrefs(writeDevicePreferences(deviceProfile, seeded));
-    }
-  }, [loading, deviceProfile, library.preferences]);
-
-  // Reload per-device profile cleanly if the viewport crosses between mobile and desktop on web
-  useEffect(() => {
-    if (isNativeCapacitorApp()) return;
-    const handleResize = () => {
-      const nextProfile = resolveDeviceProfile();
-      setDeviceProfile((prev) => {
-        if (prev === nextProfile) return prev;
-        setDevicePrefs(readDevicePreferences(nextProfile, library.preferences));
-        return nextProfile;
-      });
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, [library.preferences]);
+  const {
+    devicePrefs,
+    setLayoutMode,
+    setShowRecommendations,
+    setUiZoomPercent,
+  } = useDevicePreferences({
+    ready: !loading,
+    legacyFallback: library.preferences,
+  });
 
   const layoutMode = devicePrefs.layoutMode;
   const ratingSystem = library.preferences.ratingSystem ?? 'reactions';
@@ -209,7 +150,7 @@ export function App() {
   const [previewRecommendedGame, setPreviewRecommendedGame] = useState<RecommendedGame | null>(null);
   const [forceShowcaseNonce, setForceShowcaseNonce] = useState(0);
   const [inlineExpanded, setInlineExpanded] = useState(false);
-  const [mobileLaneDrawerOpen, setMobileLaneDrawerOpen] = useState(false);
+  const [mobileDetailDrawerOpen, setMobileDetailDrawerOpen] = useState(false);
   const [mobileDrawerMode, setMobileDrawerMode] = useState<'preview' | 'edit'>('edit');
   const [mobilePreviewReturnToEdit, setMobilePreviewReturnToEdit] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -364,8 +305,8 @@ export function App() {
           setSettingsModalOpen(false);
           return;
         }
-        if (mobileLaneDrawerOpen) {
-          setMobileLaneDrawerOpen(false);
+        if (mobileDetailDrawerOpen) {
+          setMobileDetailDrawerOpen(false);
           return;
         }
         if (inlineExpanded) {
@@ -400,7 +341,7 @@ export function App() {
     onboardingStep,
     addModalOpen,
     settingsModalOpen,
-    mobileLaneDrawerOpen,
+    mobileDetailDrawerOpen,
     inlineExpanded,
     isDesktopViewport,
     uiZoomPercent,
@@ -415,7 +356,7 @@ export function App() {
       onboardingStep,
       settingsModalOpen,
       addModalOpen,
-      mobileDrawerOpen: mobileLaneDrawerOpen,
+      mobileDrawerOpen: mobileDetailDrawerOpen,
       mobileDrawerMode: previewRecommendedGame ? 'preview' : mobileDrawerMode,
       mobilePreviewReturnToEdit: !previewRecommendedGame && mobilePreviewReturnToEdit,
     });
@@ -438,7 +379,7 @@ export function App() {
         setMobilePreviewReturnToEdit(false);
         break;
       case 'close_mobile_drawer':
-        setMobileLaneDrawerOpen(false);
+        setMobileDetailDrawerOpen(false);
         setMobilePreviewReturnToEdit(false);
         break;
       default:
@@ -450,7 +391,7 @@ export function App() {
     onboardingStep,
     settingsModalOpen,
     addModalOpen,
-    mobileLaneDrawerOpen,
+    mobileDetailDrawerOpen,
     mobileDrawerMode,
     mobilePreviewReturnToEdit,
     previewRecommendedGame,
@@ -497,8 +438,8 @@ export function App() {
   const overlayDepth =
     (addModalOpen ? 1 : 0) +
     (settingsModalOpen ? 1 : 0) +
-    (mobileLaneDrawerOpen ? 1 : 0) +
-    (mobileLaneDrawerOpen &&
+    (mobileDetailDrawerOpen ? 1 : 0) +
+    (mobileDetailDrawerOpen &&
     !previewRecommendedGame &&
     mobileDrawerMode === 'preview' &&
     mobilePreviewReturnToEdit
@@ -569,7 +510,7 @@ export function App() {
   );
 
   // Default to the top-most Now Playing game (falling back to the next non-empty category)
-  const defaultLaneGameId = useMemo(() => {
+  const defaultSelectedGameId = useMemo(() => {
     for (const statusMeta of GAME_STATUSES) {
       const sortMode = library.preferences.categorySorts?.[statusMeta.key] ?? 'manual';
       const sorted = sortGamesForCategory(
@@ -583,15 +524,15 @@ export function App() {
     return null;
   }, [library.games, library.preferences.categorySorts]);
 
-  const effectiveLaneGame = useMemo(() => {
+  const effectiveSelectedGame = useMemo(() => {
     if (selectedGameId) {
       const found = library.games.find((g) => g.id === selectedGameId);
       if (found) return found;
     }
-    return defaultLaneGameId
-      ? library.games.find((g) => g.id === defaultLaneGameId) ?? null
+    return defaultSelectedGameId
+      ? library.games.find((g) => g.id === defaultSelectedGameId) ?? null
       : null;
-  }, [selectedGameId, defaultLaneGameId, library.games]);
+  }, [selectedGameId, defaultSelectedGameId, library.games]);
 
   const hasSampleGames = useMemo(
     () => library.games.some((g) => g.isSample),
@@ -627,7 +568,7 @@ export function App() {
     setPreviewRecommendedGame(null);
     setSelectedGameId(created.id);
     setInlineExpanded(false);
-    setMobileLaneDrawerOpen(false);
+    setMobileDetailDrawerOpen(false);
   };
 
   const resetFilters = () => {
@@ -805,7 +746,7 @@ export function App() {
                     setInlineExpanded(false);
                     setMobileDrawerMode('preview');
                     setMobilePreviewReturnToEdit(false);
-                    setMobileLaneDrawerOpen(true);
+                    setMobileDetailDrawerOpen(true);
                     if (isDesktopViewport && !rightPanelOpen) {
                       setRightPanelOpen(true);
                     }
@@ -835,7 +776,7 @@ export function App() {
               <KanbanBoard
                 allGames={library.games}
                 filteredIds={filteredIds}
-                selectedGameId={previewRecommendedGame ? null : effectiveLaneGame?.id ?? null}
+                selectedGameId={previewRecommendedGame ? null : effectiveSelectedGame?.id ?? null}
                 layoutMode={layoutMode}
                 ratingSystem={ratingSystem}
                 hiddenCategories={hiddenCategories}
@@ -851,7 +792,7 @@ export function App() {
                   setInlineExpanded(false);
                   setMobileDrawerMode('edit');
                   setMobilePreviewReturnToEdit(false);
-                  setMobileLaneDrawerOpen(true);
+                  setMobileDetailDrawerOpen(true);
                 }}
                 onPreviewGame={(game) => {
                   setPreviewRecommendedGame(null);
@@ -860,7 +801,7 @@ export function App() {
                   setForceShowcaseNonce((n) => n + 1);
                   setMobileDrawerMode('preview');
                   setMobilePreviewReturnToEdit(false);
-                  setMobileLaneDrawerOpen(true);
+                  setMobileDetailDrawerOpen(true);
                   if (isDesktopViewport && !rightPanelOpen) {
                     setRightPanelOpen(true);
                   }
@@ -871,7 +812,7 @@ export function App() {
                   setInlineExpanded(true);
                   setMobileDrawerMode('edit');
                   setMobilePreviewReturnToEdit(false);
-                  setMobileLaneDrawerOpen(true);
+                  setMobileDetailDrawerOpen(true);
                   if (isDesktopViewport && !rightPanelOpen) {
                     setRightPanelOpen(true);
                   }
@@ -889,7 +830,7 @@ export function App() {
 
             {rightPanelOpen && (
               <GameDetailDrawer
-                game={effectiveLaneGame}
+                game={effectiveSelectedGame}
                 recommendedGame={previewRecommendedGame}
                 forceShowcaseNonce={forceShowcaseNonce}
                 variant="inline"
@@ -914,8 +855,8 @@ export function App() {
 
       <div className="lg:hidden">
         <GameDetailDrawer
-          game={mobileLaneDrawerOpen ? effectiveLaneGame : null}
-          recommendedGame={mobileLaneDrawerOpen ? previewRecommendedGame : null}
+          game={mobileDetailDrawerOpen ? effectiveSelectedGame : null}
+          recommendedGame={mobileDetailDrawerOpen ? previewRecommendedGame : null}
           variant="drawer"
           drawerMode={previewRecommendedGame ? 'preview' : mobileDrawerMode}
           canReturnToEdit={!previewRecommendedGame && mobilePreviewReturnToEdit}
@@ -924,7 +865,7 @@ export function App() {
             setMobilePreviewReturnToEdit(Boolean(fromEdit));
           }}
           onClose={() => {
-            setMobileLaneDrawerOpen(false);
+            setMobileDetailDrawerOpen(false);
             setMobilePreviewReturnToEdit(false);
           }}
           ratingSystem={ratingSystem}

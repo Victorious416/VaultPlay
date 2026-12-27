@@ -10,7 +10,16 @@ import type {
   Sentiment,
 } from '../../shared/types';
 import {
+  DESKTOP_GAME_ROW_LAYOUT,
+  getDesktopGameRowGridClass,
+  getDesktopGameRowStateClass,
+  getDesktopPlatformClusterClass,
+  shouldShowDesktopPlatinumToggle,
+} from '../utils/gameRowLayout';
+import {
+  POST_GESTURE_CLICK_SUPPRESS_MS,
   ROW_LONG_PRESS_MS,
+  TOUCH_CONTEXT_MENU_GUARD_MS,
   hasExceededLongPressMoveTolerance,
 } from '../utils/longPress';
 import { formatReleaseDatePill } from '../utils/releaseDate';
@@ -121,7 +130,7 @@ export function KanbanGameCard({
       suppressClickTimerRef.current = setTimeout(() => {
         suppressNextClickRef.current = false;
         suppressClickTimerRef.current = null;
-      }, 250);
+      }, POST_GESTURE_CLICK_SUPPRESS_MS);
     }
   }, [isDragging, cancelLongPress]);
 
@@ -263,7 +272,7 @@ export function KanbanGameCard({
         {...desktopCoverDragProps}
         onClickCapture={handleClickCapture}
         onContextMenu={(e) => {
-          if (Date.now() - lastTouchTimeRef.current < 1500) {
+          if (Date.now() - lastTouchTimeRef.current < TOUCH_CONTEXT_MENU_GUARD_MS) {
             e.preventDefault();
           }
         }}
@@ -303,7 +312,7 @@ export function KanbanGameCard({
             }
           }}
           onContextMenu={(e) => {
-            if (isMobileView || Date.now() - lastTouchTimeRef.current < 1500) {
+            if (isMobileView || Date.now() - lastTouchTimeRef.current < TOUCH_CONTEXT_MENU_GUARD_MS) {
               e.preventDefault();
             }
           }}
@@ -442,14 +451,10 @@ export function KanbanGameCard({
     );
   }
 
-  // HYBRID MODE: compact flex row on mobile (cover-art drag trigger);
-  // uniform 5-column CSS Grid on desktop so every column aligns vertically down the list.
+  // HYBRID MODE (Desktop): uniform 5-column CSS Grid driven by shared tokens in gameRowLayout.ts
   if (!isMobileView) {
     const rowDragProps = isOverlay ? {} : { ...attributes, ...listeners };
-    const desktopRatingColClass =
-      ratingSystem === 'stars'
-        ? 'grid-cols-[minmax(0,1fr)_112px_92px_108px_20px]'
-        : 'grid-cols-[minmax(0,1fr)_112px_92px_64px_20px]';
+    const desktopCols = DESKTOP_GAME_ROW_LAYOUT.columns;
 
     return (
       <div
@@ -462,22 +467,18 @@ export function KanbanGameCard({
           onSelect(game);
         }}
         aria-selected={isSelected}
-        className={`group relative grid ${desktopRatingColClass} min-h-[38px] w-full items-center gap-2 rounded-lg border px-2 py-1 transition-all select-none ${
-          isOverlay
-            ? 'bg-[#231742]/95 border-[#00F0FF] ring-2 ring-[#00F0FF]/55 shadow-[0_14px_32px_rgba(0,240,255,0.28)] scale-[1.015] cursor-grabbing'
-            : isDragging
-              ? 'opacity-35 border-dashed border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/30 bg-[#171029]/60 scale-[0.99]'
-              : isSelected
-                ? 'bg-gradient-to-r from-[#FF2E97]/20 via-[#1E1436] to-[#00F0FF]/15 border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/25 shadow-[0_0_16px_rgba(0,240,255,0.12)] cursor-pointer'
-                : 'bg-[#171029]/85 border-white/[0.06] hover:border-[#FF2E97]/45 hover:bg-[#1E1535] cursor-pointer'
-        }`}
+        className={`${DESKTOP_GAME_ROW_LAYOUT.rowBase} ${getDesktopGameRowGridClass(ratingSystem)} ${getDesktopGameRowStateClass({
+          isOverlay,
+          isDragging,
+          isSelected,
+        })}`}
       >
         {/* Column 1: Drag handle + 3:4 Cover thumbnail + Game Title + optional note icon */}
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className={desktopCols.title}>
           <span
             data-drag-grip="true"
             aria-hidden="true"
-            className="flex shrink-0 items-center text-slate-600 group-hover:text-slate-400 cursor-grab active:cursor-grabbing"
+            className={desktopCols.dragGrip}
           >
             <GripVertical className="w-3.5 h-3.5" />
           </span>
@@ -495,8 +496,8 @@ export function KanbanGameCard({
             onTouchStart={(e) => e.stopPropagation()}
             aria-label={`Preview ${game.title}`}
             title={`Preview ${game.title}`}
-            className={`relative w-[22px] shrink-0 rounded-[4px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#00F0FF] cursor-pointer transition-transform ${
-              isOverlay ? 'ring-2 ring-[#00F0FF] scale-105 shadow-[0_0_12px_rgba(0,240,255,0.55)]' : ''
+            className={`${desktopCols.coverThumb} ${
+              isOverlay ? desktopCols.coverThumbOverlay : ''
             }`}
           >
             <GameCoverArt
@@ -508,7 +509,7 @@ export function KanbanGameCard({
           </button>
 
           <h3
-            className={`min-w-0 truncate text-[13px] font-medium leading-tight ${
+            className={`${desktopCols.titleText} ${
               isSelected ? 'text-white' : 'text-slate-100 group-hover:text-white'
             }`}
           >
@@ -518,7 +519,7 @@ export function KanbanGameCard({
           {hasNotes && (
             <span
               title={game.notes.slice(0, 120)}
-              className="inline-flex shrink-0 items-center text-slate-500 group-hover:text-[#00F0FF]/80"
+              className={desktopCols.noteIcon}
             >
               <StickyNote className="w-3 h-3" />
             </span>
@@ -526,32 +527,28 @@ export function KanbanGameCard({
         </div>
 
         {/* Column 2: Fixed-width centered Release Date */}
-        <div className="flex w-[112px] items-center justify-center">
+        <div className={desktopCols.releaseDate}>
           {releasePill ? (
-            <span className="inline-flex max-w-full items-center justify-center gap-1 rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#FFC078] whitespace-nowrap">
+            <span className={desktopCols.upcomingDatePill}>
               <Calendar className="w-2.5 h-2.5 shrink-0" />
               <span className="truncate">{releasePill}</span>
             </span>
           ) : desktopReleaseDate ? (
-            <span className="truncate text-center text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
+            <span className={desktopCols.releaseDateText}>
               {desktopReleaseDate}
             </span>
           ) : null}
         </div>
 
         {/* Column 3: Right-aligned Platform icons (plus Platinum toggle ONLY on Completed rows) */}
-        <div className="flex w-[92px] items-center justify-end gap-1.5 overflow-hidden">
-          <div
-            className={`inline-flex items-center justify-end ${
-              game.platforms.length >= 4 ? 'gap-1' : 'gap-1.5'
-            }`}
-          >
+        <div className={desktopCols.platforms}>
+          <div className={getDesktopPlatformClusterClass(game.platforms.length)}>
             {game.platforms.map((platform) => (
               <PlatformIcon key={platform} platform={platform} size="sm" />
             ))}
           </div>
 
-          {game.status === 'completed' && (
+          {shouldShowDesktopPlatinumToggle(game.status) && (
             <button
               type="button"
               onClick={(e) => {
@@ -571,10 +568,10 @@ export function KanbanGameCard({
                   ? 'Platinumed / 100% Completed (click to unset)'
                   : 'Mark as Platinumed / 100%'
               }
-              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-[13px] leading-none transition-all ${
+              className={`${desktopCols.platinumToggleBase} ${
                 game.platinumed
-                  ? 'border-[#FF9F43]/60 bg-gradient-to-r from-[#FF9F43]/25 to-[#00F0FF]/15 shadow-[0_0_10px_rgba(255,159,67,0.3)]'
-                  : 'border-transparent opacity-35 grayscale hover:opacity-100 hover:grayscale-0 hover:border-[#FF9F43]/40 hover:bg-[#FF9F43]/10'
+                  ? desktopCols.platinumToggleActive
+                  : desktopCols.platinumToggleIdle
               }`}
             >
               <span role="img" aria-hidden="true">🏆</span>
@@ -584,7 +581,7 @@ export function KanbanGameCard({
 
         {/* Column 4: Full inline Rating / Sentiment controls */}
         <div
-          className={`flex items-center justify-center ${isOverlay ? 'pointer-events-none' : ''}`}
+          className={`${desktopCols.rating} ${isOverlay ? 'pointer-events-none' : ''}`}
         >
           <RatingSelector
             ratingSystem={ratingSystem}
@@ -599,7 +596,7 @@ export function KanbanGameCard({
         </div>
 
         {/* Column 5: Far-right Quick Move Menu */}
-        <div className="flex w-5 items-center justify-end">
+        <div className={desktopCols.menu}>
           {!isOverlay ? (
             <QuickMoveMenu
               currentStatus={game.status}
@@ -625,7 +622,7 @@ export function KanbanGameCard({
               onDelete={() => onDelete(game.id)}
             />
           ) : (
-            <span aria-hidden="true" className="h-5 w-5" />
+            <span aria-hidden="true" className={desktopCols.menuOverlaySpacer} />
           )}
         </div>
       </div>
@@ -633,21 +630,19 @@ export function KanbanGameCard({
   }
 
   // HYBRID MODE (Mobile): compact horizontal row with micro 3:4 cover art as the drag trigger.
-  const rowDragProps = isOverlay || isMobileView ? {} : { ...attributes, ...listeners };
-  const coverDragProps = isOverlay || !isMobileView ? {} : { ...attributes, ...listeners };
+  const coverDragProps = isOverlay ? {} : { ...attributes, ...listeners };
 
   return (
     <div
       ref={setCombinedRef}
       style={style}
-      {...rowDragProps}
       onClickCapture={handleClickCapture}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchEnd}
       onContextMenu={(e) => {
-        if (Date.now() - lastTouchTimeRef.current < 1500) {
+        if (Date.now() - lastTouchTimeRef.current < TOUCH_CONTEXT_MENU_GUARD_MS) {
           e.preventDefault();
         }
       }}
@@ -656,7 +651,7 @@ export function KanbanGameCard({
         onSelect(game);
       }}
       aria-selected={isSelected}
-      className={`group relative flex min-h-[34px] sm:min-h-[38px] py-0.5 sm:py-1 px-1.5 sm:px-2 w-full items-center gap-1.5 sm:gap-2.5 rounded-lg border transition-all touch-pan-y [-webkit-touch-callout:none] select-none ${
+      className={`group relative flex min-h-[34px] py-0.5 px-1.5 w-full items-center gap-1.5 rounded-lg border transition-all touch-pan-y [-webkit-touch-callout:none] select-none ${
         isOverlay
           ? 'bg-[#231742]/95 border-[#00F0FF] ring-2 ring-[#00F0FF]/55 shadow-[0_14px_32px_rgba(0,240,255,0.28)] scale-[1.025] cursor-grabbing'
           : isDragging
@@ -668,20 +663,9 @@ export function KanbanGameCard({
                 : 'bg-[#171029]/85 border-white/[0.06] hover:border-[#FF2E97]/45 hover:bg-[#1E1535] cursor-pointer'
       }`}
     >
-      {/* Desktop-only Drag Grip (never rendered on mobile) */}
-      {!isMobileView && (
-        <span
-          data-drag-grip="true"
-          aria-hidden="true"
-          className="hidden sm:flex shrink-0 items-center text-slate-600 group-hover:text-slate-400 cursor-grab active:cursor-grabbing"
-        >
-          <GripVertical className="w-3.5 h-3.5" />
-        </span>
-      )}
-
-      {/* Micro 3:4 Box Art Thumbnail: tap opens preview; hold & drag on mobile reorders/moves */}
+      {/* Micro 3:4 Box Art Thumbnail: tap opens preview; hold & drag reorders/moves */}
       <button
-        ref={!isOverlay && isMobileView ? setActivatorNodeRef : undefined}
+        ref={!isOverlay ? setActivatorNodeRef : undefined}
         type="button"
         data-cover-drag="true"
         {...coverDragProps}
@@ -691,58 +675,34 @@ export function KanbanGameCard({
           (onPreview ?? onSelect)(game);
         }}
         onTouchStart={(e) => {
-          if (isMobileView) {
-            lastTouchTimeRef.current = Date.now();
-            cancelLongPress();
-            if (!isOverlay) {
-              listeners?.onTouchStart?.(e);
-            }
-          } else {
-            e.stopPropagation();
+          lastTouchTimeRef.current = Date.now();
+          cancelLongPress();
+          if (!isOverlay) {
+            listeners?.onTouchStart?.(e);
           }
         }}
         onPointerDown={(e) => {
-          if (isMobileView) {
-            if (!isOverlay) {
-              listeners?.onPointerDown?.(e);
-            }
-          } else {
-            e.stopPropagation();
+          if (!isOverlay) {
+            listeners?.onPointerDown?.(e);
           }
         }}
         onMouseDown={(e) => {
-          if (!isMobileView) {
-            e.stopPropagation();
-          } else if (!isOverlay) {
+          if (!isOverlay) {
             listeners?.onMouseDown?.(e);
           }
         }}
         onContextMenu={(e) => {
-          if (isMobileView || Date.now() - lastTouchTimeRef.current < 1500) {
-            e.preventDefault();
-          }
+          e.preventDefault();
         }}
-        style={
-          isMobileView
-            ? {
-                touchAction: 'none',
-                WebkitUserSelect: 'none',
-                userSelect: 'none',
-                WebkitTouchCallout: 'none',
-              }
-            : undefined
-        }
-        aria-label={
-          isMobileView
-            ? `Tap to preview or hold to drag ${game.title}`
-            : `Preview ${game.title}`
-        }
-        title={isMobileView ? `Tap to preview · Hold to drag` : `Preview ${game.title}`}
-        className={`relative w-[18px] sm:w-[22px] shrink-0 rounded-[4px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#00F0FF] cursor-pointer transition-transform ${
-          isMobileView
-            ? "touch-none select-none [-webkit-user-select:none] [-webkit-touch-callout:none] active:scale-95 before:content-[''] before:absolute before:-inset-1.5 sm:before:hidden"
-            : 'touch-pan-y'
-        } ${
+        style={{
+          touchAction: 'none',
+          WebkitUserSelect: 'none',
+          userSelect: 'none',
+          WebkitTouchCallout: 'none',
+        }}
+        aria-label={`Tap to preview or hold to drag ${game.title}`}
+        title="Tap to preview · Hold to drag"
+        className={`relative w-[18px] shrink-0 rounded-[4px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#00F0FF] cursor-pointer transition-transform touch-none select-none [-webkit-user-select:none] [-webkit-touch-callout:none] active:scale-95 before:content-[''] before:absolute before:-inset-1.5 ${
           isOverlay
             ? 'ring-2 ring-[#00F0FF] scale-105 shadow-[0_0_12px_rgba(0,240,255,0.55)]'
             : ''
@@ -757,51 +717,21 @@ export function KanbanGameCard({
       </button>
 
       {/* Title (crisp white on mobile with regular weight 400) */}
-      <h3
-        className={`flex-1 min-w-0 truncate text-sm sm:text-[13px] font-normal sm:font-medium leading-tight ${
-          isSelected
-            ? 'text-white'
-            : 'text-white sm:text-slate-100 sm:group-hover:text-white'
-        }`}
-      >
+      <h3 className="flex-1 min-w-0 truncate text-sm font-normal leading-tight text-white">
         {game.title}
       </h3>
 
-      {/* Right-aligned Metadata, Platforms, Active Rating & Desktop Menu */}
-      <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
-        {/* Release Date Pill (Upcoming — hidden on mobile for maximum title space) */}
-        {releasePill ? (
-          <span className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#FFC078]">
-            <Calendar className="w-2.5 h-2.5 shrink-0" />
-            <span>{releasePill}</span>
-          </span>
-        ) : (
-          game.releaseDateHuman && (
-            <span className="hidden md:inline shrink-0 text-[11px] text-slate-500">
-              {game.releaseDateHuman}
-            </span>
-          )
-        )}
-
-        {/* Note Indicator */}
-        {hasNotes && (
-          <span
-            title={game.notes.slice(0, 120)}
-            className="hidden sm:inline-flex shrink-0 items-center text-slate-500 group-hover:text-[#00F0FF]/80"
-          >
-            <StickyNote className="w-3 h-3" />
-          </span>
-        )}
-
+      {/* Right-aligned Platforms, Completed Platinum Badge & Single Active Rating */}
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         {/* Platform Icons Cluster */}
-        <div className="inline-flex shrink-0 items-center justify-end gap-1 sm:gap-1.5">
+        <div className="inline-flex shrink-0 items-center justify-end gap-1">
           {game.platforms.map((platform) => (
             <PlatformIcon key={platform} platform={platform} size="sm" />
           ))}
         </div>
 
-        {/* Platinum / 100% Trophy Emoji Toggle (Completed category) */}
-        {game.status === 'completed' && (
+        {/* Platinum / 100% Trophy Badge (shown on mobile only when achieved) */}
+        {game.status === 'completed' && game.platinumed && (
           <button
             type="button"
             onClick={(e) => {
@@ -809,24 +739,10 @@ export function KanbanGameCard({
               if (!isOverlay) onTogglePlatinum?.(game.id);
             }}
             onPointerDown={(e) => e.stopPropagation()}
-            aria-pressed={Boolean(game.platinumed)}
-            aria-label={
-              game.platinumed
-                ? `Unmark ${game.title} as Platinumed / 100%`
-                : `Mark ${game.title} as Platinumed / 100%`
-            }
-            title={
-              game.platinumed
-                ? 'Platinumed / 100% Completed (click to unset)'
-                : 'Mark as Platinumed / 100%'
-            }
-            className={`${
-              game.platinumed ? 'inline-flex' : 'hidden sm:inline-flex'
-            } h-5 w-5 sm:h-6 sm:w-6 shrink-0 items-center justify-center rounded-md border text-xs sm:text-[13px] leading-none transition-all ${
-              game.platinumed
-                ? 'border-[#FF9F43]/60 bg-gradient-to-r from-[#FF9F43]/25 to-[#00F0FF]/15 shadow-[0_0_10px_rgba(255,159,67,0.3)]'
-                : 'border-transparent opacity-35 grayscale hover:opacity-100 hover:grayscale-0 hover:border-[#FF9F43]/40 hover:bg-[#FF9F43]/10'
-            }`}
+            aria-pressed={true}
+            aria-label={`Unmark ${game.title} as Platinumed / 100%`}
+            title="Platinumed / 100% Completed (click to unset)"
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[#FF9F43]/60 bg-gradient-to-r from-[#FF9F43]/25 to-[#00F0FF]/15 text-xs leading-none shadow-[0_0_10px_rgba(255,159,67,0.3)] transition-all"
           >
             <span role="img" aria-hidden="true">🏆</span>
           </button>

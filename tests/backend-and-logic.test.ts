@@ -45,7 +45,6 @@ import {
 } from '../src/api/igdbCloudClient.js';
 import { formatFirebaseAuthError } from '../src/hooks/useAuth.js';
 import {
-  moveGameStepInCategory,
   moveOrReorderGames,
   sortGamesForCategory,
 } from '../src/hooks/useLibrary.js';
@@ -64,18 +63,30 @@ import {
 } from '../src/lib/firestoreLibrary.js';
 import { resolveBackNavigationAction } from '../src/utils/backNavigation.js';
 import {
+  DESKTOP_GAME_ROW_LAYOUT,
+  getDesktopGameRowGridClass,
+  getDesktopPlatformClusterClass,
+  shouldShowDesktopPlatinumToggle,
+} from '../src/utils/gameRowLayout.js';
+import {
   MOBILE_TOUCH_DRAG_ACTIVATION,
+  POST_GESTURE_CLICK_SUPPRESS_MS,
   ROW_LONG_PRESS_MS,
+  TOUCH_CONTEXT_MENU_GUARD_MS,
   hasExceededLongPressMoveTolerance,
 } from '../src/utils/longPress.js';
 import {
+  DEFAULT_DEVICE_PREFERENCES,
   DEFAULT_UI_ZOOM,
   DEVICE_PREFS_STORAGE_KEY_PREFIX,
   clampUiZoomPercent,
   getVisibleCategoryStatuses,
   matchesNumericRatingFilter,
+  normalizeDevicePreferences,
+  patchDevicePreferences,
   readDevicePreferences,
   resolveDeviceProfile,
+  seedDevicePreferencesIfUnset,
   stepUiZoomPercent,
   writeDevicePreferences,
 } from '../src/utils/preferences.js';
@@ -1672,54 +1683,31 @@ describe('15. Game Row Long-Press Move Tolerance', () => {
     // Mobile cover-art touch drag engages faster than row long-press menu
     expect(MOBILE_TOUCH_DRAG_ACTIVATION).toEqual({ delay: 220, tolerance: 8 });
     expect(MOBILE_TOUCH_DRAG_ACTIVATION.delay).toBeLessThan(ROW_LONG_PRESS_MS);
+    expect(POST_GESTURE_CLICK_SUPPRESS_MS).toBeGreaterThanOrEqual(150);
+    expect(TOUCH_CONTEXT_MENU_GUARD_MS).toBeGreaterThanOrEqual(1000);
   });
 });
 
-describe('16. Single-Step Lane Reordering (Move Up / Move Down)', () => {
-  const mkGame = (id: string, title: string, order: number, status: GameItem['status'] = 'in_queue'): GameItem => ({
-    id,
-    title,
-    status,
-    order,
-    platforms: ['pc'],
-    coverUrl: null,
-    customCoverUrl: null,
-    firstReleaseTimestamp: null,
-    releaseDateHuman: null,
-    sentiment: null,
-    notes: '',
-    createdAt: '2026-01-01T00:00:00Z',
-    updatedAt: '2026-01-01T00:00:00Z',
-  });
+describe('16. Shared Desktop Game List Row Layout Tokens', () => {
+  it('defines uniform desktop grid columns and only displays Platinum toggle on completed rows', () => {
+    expect(getDesktopGameRowGridClass('reactions')).toBe(
+      DESKTOP_GAME_ROW_LAYOUT.gridCols.default
+    );
+    expect(getDesktopGameRowGridClass('ten_point')).toBe(
+      DESKTOP_GAME_ROW_LAYOUT.gridCols.default
+    );
+    expect(getDesktopGameRowGridClass('stars')).toBe(
+      DESKTOP_GAME_ROW_LAYOUT.gridCols.stars
+    );
 
-  it('swaps a game one slot up/down, no-ops at boundaries, and switches auto-sorted lanes to manual', () => {
-    const games = [
-      mkGame('g1', 'Charlie', 0),
-      mkGame('g2', 'Alpha', 1),
-      mkGame('g3', 'Bravo', 2),
-    ];
+    expect(getDesktopPlatformClusterClass(2)).toContain('gap-1.5');
+    expect(getDesktopPlatformClusterClass(4)).toContain('gap-1');
 
-    // Move middle item up
-    const upRes = moveGameStepInCategory(games, 'g2', 'up');
-    expect(upRes.changed).toBe(true);
-    expect(upRes.switchedToManual).toBe(false);
-    expect(upRes.games.map((g) => g.id)).toEqual(['g2', 'g1', 'g3']);
-    expect(upRes.games.map((g) => g.order)).toEqual([0, 1, 2]);
-
-    // Move top item up -> graceful no-op
-    const topNoop = moveGameStepInCategory(upRes.games, 'g2', 'up');
-    expect(topNoop.changed).toBe(false);
-
-    // Move bottom item down -> graceful no-op
-    const bottomNoop = moveGameStepInCategory(upRes.games, 'g3', 'down');
-    expect(bottomNoop.changed).toBe(false);
-
-    // Move down inside a name_asc-sorted lane ([Alpha, Bravo, Charlie]) -> switches to manual
-    const sortedDown = moveGameStepInCategory(games, 'g2', 'down', { in_queue: 'name_asc' });
-    expect(sortedDown.changed).toBe(true);
-    expect(sortedDown.switchedToManual).toBe(true);
-    expect(sortedDown.status).toBe('in_queue');
-    expect(sortedDown.games.map((g) => g.title)).toEqual(['Bravo', 'Alpha', 'Charlie']);
+    expect(shouldShowDesktopPlatinumToggle('completed')).toBe(true);
+    expect(shouldShowDesktopPlatinumToggle('now_playing')).toBe(false);
+    expect(shouldShowDesktopPlatinumToggle('in_queue')).toBe(false);
+    expect(shouldShowDesktopPlatinumToggle('upcoming')).toBe(false);
+    expect(shouldShowDesktopPlatinumToggle('paused_dropped')).toBe(false);
   });
 });
 
@@ -2661,6 +2649,43 @@ describe('22. Hybrid/Covers Only, Legacy Mode Migration & Per-Device Preferences
       layoutMode: 'hybrid',
       showRecommendations: false,
       uiZoomPercent: 90,
+    });
+
+    // Centralized defaults, alias normalization, patch, and one-time seeding
+    expect(DEFAULT_DEVICE_PREFERENCES).toEqual({
+      layoutMode: 'hybrid',
+      showRecommendations: true,
+      uiZoomPercent: 100,
+    });
+    expect(
+      normalizeDevicePreferences(
+        { layoutMode: 'lanes', showRecommendedSpotlight: false, uiZoomPercent: 124 },
+        'desktop'
+      )
+    ).toEqual({
+      layoutMode: 'hybrid',
+      showRecommendations: false,
+      uiZoomPercent: 120,
+    });
+
+    expect(patchDevicePreferences('mobile', { uiZoomPercent: 110 })).toEqual({
+      layoutMode: 'hybrid',
+      showRecommendations: false,
+      uiZoomPercent: 110,
+    });
+    // Existing profile is not overwritten by seedDevicePreferencesIfUnset
+    expect(seedDevicePreferencesIfUnset('desktop', { layoutMode: 'hybrid' })).toBeNull();
+    storageMap.delete(`${DEVICE_PREFS_STORAGE_KEY_PREFIX}desktop`);
+    expect(
+      seedDevicePreferencesIfUnset('desktop', {
+        layoutMode: 'lanes' as never,
+        showRecommendations: false,
+        uiZoomPercent: 130,
+      })
+    ).toEqual({
+      layoutMode: 'hybrid',
+      showRecommendations: false,
+      uiZoomPercent: 130,
     });
   });
 });

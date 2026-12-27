@@ -8,6 +8,7 @@ import {
   normalizeLayoutMode,
   sanitizeGame,
   sanitizePreferences,
+  sanitizeUiZoomPercent,
 } from '../../shared/librarySanitizer.js';
 import type { GameItem, LibraryState, UserPreferences } from '../../shared/types.js';
 
@@ -138,11 +139,7 @@ export function serializeUserDocForFirestore(state: LibraryState): Record<string
       autoHideEmptyCategories: Boolean(state.preferences.autoHideEmptyCategories),
       showRecommendations: state.preferences.showRecommendations !== false,
       rightPanelOpen: state.preferences.rightPanelOpen !== false,
-      uiZoomPercent:
-        typeof state.preferences.uiZoomPercent === 'number' &&
-        Number.isFinite(state.preferences.uiZoomPercent)
-          ? Math.min(150, Math.max(70, Math.round(state.preferences.uiZoomPercent / 10) * 10))
-          : 100,
+      uiZoomPercent: sanitizeUiZoomPercent(state.preferences.uiZoomPercent),
     },
     updatedAt: state.updatedAt,
   };

@@ -4,6 +4,8 @@ export const MOBILE_TOUCH_DRAG_ACTIVATION = {
   delay: 220,
   tolerance: 8,
 } as const;
+export const POST_GESTURE_CLICK_SUPPRESS_MS = 250;
+export const TOUCH_CONTEXT_MENU_GUARD_MS = 1500;
 
 /**
  * Returns true when touch movement exceeds the allowed jitter radius during a long-press,
