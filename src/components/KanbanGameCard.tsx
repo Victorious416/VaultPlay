@@ -448,8 +448,8 @@ export function KanbanGameCard({
     const rowDragProps = isOverlay ? {} : { ...attributes, ...listeners };
     const desktopRatingColClass =
       ratingSystem === 'stars'
-        ? 'grid-cols-[minmax(0,1fr)_124px_118px_112px_20px]'
-        : 'grid-cols-[minmax(0,1fr)_124px_118px_68px_20px]';
+        ? 'grid-cols-[minmax(0,1fr)_112px_92px_108px_20px]'
+        : 'grid-cols-[minmax(0,1fr)_112px_92px_64px_20px]';
 
     return (
       <div
@@ -462,7 +462,7 @@ export function KanbanGameCard({
           onSelect(game);
         }}
         aria-selected={isSelected}
-        className={`group relative grid ${desktopRatingColClass} min-h-[38px] w-full items-center gap-3 rounded-lg border px-2.5 py-1 transition-all select-none ${
+        className={`group relative grid ${desktopRatingColClass} min-h-[38px] w-full items-center gap-2 rounded-lg border px-2 py-1 transition-all select-none ${
           isOverlay
             ? 'bg-[#231742]/95 border-[#00F0FF] ring-2 ring-[#00F0FF]/55 shadow-[0_14px_32px_rgba(0,240,255,0.28)] scale-[1.015] cursor-grabbing'
             : isDragging
@@ -526,7 +526,7 @@ export function KanbanGameCard({
         </div>
 
         {/* Column 2: Fixed-width centered Release Date */}
-        <div className="flex w-[124px] items-center justify-center">
+        <div className="flex w-[112px] items-center justify-center">
           {releasePill ? (
             <span className="inline-flex max-w-full items-center justify-center gap-1 rounded-md border border-[#FF9F43]/40 bg-[#FF9F43]/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-[#FFC078] whitespace-nowrap">
               <Calendar className="w-2.5 h-2.5 shrink-0" />
@@ -539,45 +539,47 @@ export function KanbanGameCard({
           ) : null}
         </div>
 
-        {/* Column 3: Fixed-width Platform icons + reserved Platinum slot */}
-        <div className="grid w-[118px] grid-cols-[88px_24px] items-center gap-1.5">
-          <div className="flex w-[88px] items-center justify-end gap-1.5 overflow-hidden">
+        {/* Column 3: Right-aligned Platform icons (plus Platinum toggle ONLY on Completed rows) */}
+        <div className="flex w-[92px] items-center justify-end gap-1.5 overflow-hidden">
+          <div
+            className={`inline-flex items-center justify-end ${
+              game.platforms.length >= 4 ? 'gap-1' : 'gap-1.5'
+            }`}
+          >
             {game.platforms.map((platform) => (
               <PlatformIcon key={platform} platform={platform} size="sm" />
             ))}
           </div>
 
-          <div className="flex h-6 w-6 items-center justify-center">
-            {game.status === 'completed' && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!isOverlay) onTogglePlatinum?.(game.id);
-                }}
-                onPointerDown={(e) => e.stopPropagation()}
-                onMouseDown={(e) => e.stopPropagation()}
-                aria-pressed={Boolean(game.platinumed)}
-                aria-label={
-                  game.platinumed
-                    ? `Unmark ${game.title} as Platinumed / 100%`
-                    : `Mark ${game.title} as Platinumed / 100%`
-                }
-                title={
-                  game.platinumed
-                    ? 'Platinumed / 100% Completed (click to unset)'
-                    : 'Mark as Platinumed / 100%'
-                }
-                className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-[13px] leading-none transition-all ${
-                  game.platinumed
-                    ? 'border-[#FF9F43]/60 bg-gradient-to-r from-[#FF9F43]/25 to-[#00F0FF]/15 shadow-[0_0_10px_rgba(255,159,67,0.3)]'
-                    : 'border-transparent opacity-35 grayscale hover:opacity-100 hover:grayscale-0 hover:border-[#FF9F43]/40 hover:bg-[#FF9F43]/10'
-                }`}
-              >
-                <span role="img" aria-hidden="true">🏆</span>
-              </button>
-            )}
-          </div>
+          {game.status === 'completed' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!isOverlay) onTogglePlatinum?.(game.id);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              aria-pressed={Boolean(game.platinumed)}
+              aria-label={
+                game.platinumed
+                  ? `Unmark ${game.title} as Platinumed / 100%`
+                  : `Mark ${game.title} as Platinumed / 100%`
+              }
+              title={
+                game.platinumed
+                  ? 'Platinumed / 100% Completed (click to unset)'
+                  : 'Mark as Platinumed / 100%'
+              }
+              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border text-[13px] leading-none transition-all ${
+                game.platinumed
+                  ? 'border-[#FF9F43]/60 bg-gradient-to-r from-[#FF9F43]/25 to-[#00F0FF]/15 shadow-[0_0_10px_rgba(255,159,67,0.3)]'
+                  : 'border-transparent opacity-35 grayscale hover:opacity-100 hover:grayscale-0 hover:border-[#FF9F43]/40 hover:bg-[#FF9F43]/10'
+              }`}
+            >
+              <span role="img" aria-hidden="true">🏆</span>
+            </button>
+          )}
         </div>
 
         {/* Column 4: Full inline Rating / Sentiment controls */}
