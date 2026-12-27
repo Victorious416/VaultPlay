@@ -1159,14 +1159,27 @@ export function GameDetailDrawer({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close preview"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/[0.08] hover:text-white transition-colors"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isRecommendedPreview && (
+                <button
+                  type="button"
+                  onClick={() => onSwitchDrawerMode?.('edit', false)}
+                  aria-label={`Edit details for ${game.title}`}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[#FF2E97]/40 bg-[#FF2E97]/15 px-2.5 text-[11px] font-semibold text-white hover:bg-[#FF2E97]/25 transition-colors"
+                >
+                  <Pencil className="w-3 h-3 text-[#FF9F43]" />
+                  <span>Edit</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close preview"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/[0.08] hover:text-white transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {showMobileVideoTop && parsedVideo ? (

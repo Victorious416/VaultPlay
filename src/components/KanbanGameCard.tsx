@@ -244,7 +244,10 @@ export function KanbanGameCard({
   const style = isOverlay
     ? undefined
     : {
-        transform: CSS.Transform.toString(transform),
+        transform:
+          layoutMode === 'covers'
+            ? CSS.Transform.toString(transform)
+            : CSS.Translate.toString(transform),
         transition,
       };
 
@@ -281,13 +284,13 @@ export function KanbanGameCard({
           onSelect(game);
         }}
         aria-selected={isSelected}
-        className={`group relative aspect-[3/4] w-full overflow-hidden rounded-xl border transition-all touch-pan-y [-webkit-touch-callout:none] select-none ${
+        className={`group relative aspect-[3/4] w-full overflow-hidden rounded-xl border transition-colors touch-pan-y [-webkit-touch-callout:none] select-none ${
           isOverlay
             ? 'border-[#00F0FF] ring-2 ring-[#00F0FF]/65 shadow-[0_16px_36px_rgba(0,240,255,0.32)] scale-[1.04] rotate-[1.5deg] cursor-grabbing'
             : isDragging
-              ? 'opacity-35 border-dashed border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/30 bg-[#171029]/60 scale-[0.97]'
+              ? 'opacity-30 border-dashed border-[#00F0FF]/55 bg-[#140D24]/55'
               : isPressHolding
-                ? 'border-[#00F0FF]/70 scale-[0.97] cursor-pointer'
+                ? 'border-[#00F0FF]/70 cursor-pointer'
                 : isSelected
                   ? 'border-[#00F0FF]/80 ring-2 ring-[#00F0FF]/35 shadow-[0_0_20px_rgba(0,240,255,0.25)] cursor-pointer'
                   : 'border-white/[0.1] bg-[#171029] hover:border-[#FF2E97]/60 hover:shadow-[0_8px_22px_rgba(0,0,0,0.45)] cursor-pointer'
@@ -297,6 +300,12 @@ export function KanbanGameCard({
           ref={!isOverlay && isMobileView ? setActivatorNodeRef : undefined}
           data-cover-drag="true"
           {...mobileCoverDragProps}
+          onClick={(e) => {
+            if (isMobileView) {
+              e.stopPropagation();
+              consumeSuppressedClick();
+            }
+          }}
           onTouchStart={(e) => {
             if (isMobileView) {
               lastTouchTimeRef.current = Date.now();
@@ -398,8 +407,14 @@ export function KanbanGameCard({
 
         {/* Bottom Scrim: Title, Upcoming Release Pill, Platinum & Preview CTA */}
         <div
+          onClick={(e) => {
+            if (!isMobileView) return;
+            e.stopPropagation();
+            if (isOverlay || consumeSuppressedClick() || menuOpen) return;
+            (onPreview ?? onSelect)(game);
+          }}
           className={`${
-            isMobileView ? 'pointer-events-auto touch-pan-y' : 'pointer-events-none'
+            isMobileView ? 'pointer-events-auto touch-pan-y cursor-pointer' : 'pointer-events-none'
           } absolute inset-x-0 bottom-0 z-10 flex flex-col gap-1 bg-gradient-to-t from-[#090612]/95 via-[#090612]/70 to-transparent p-2 pt-7`}
         >
           <div className="flex items-end justify-between gap-1.5">
@@ -648,31 +663,31 @@ export function KanbanGameCard({
       }}
       onClick={() => {
         if (isOverlay || consumeSuppressedClick() || menuOpen) return;
-        onSelect(game);
+        (onPreview ?? onSelect)(game);
       }}
       aria-selected={isSelected}
-      className={`group relative flex min-h-[34px] py-0.5 px-1.5 w-full items-center gap-1.5 rounded-lg border transition-all touch-pan-y [-webkit-touch-callout:none] select-none ${
+      className={`group relative flex h-[36px] px-1.5 w-full items-center gap-1.5 rounded-lg border transition-colors touch-pan-y [-webkit-touch-callout:none] select-none ${
         isOverlay
-          ? 'bg-[#231742]/95 border-[#00F0FF] ring-2 ring-[#00F0FF]/55 shadow-[0_14px_32px_rgba(0,240,255,0.28)] scale-[1.025] cursor-grabbing'
+          ? 'bg-[#241744] border-[#00F0FF] ring-2 ring-[#00F0FF]/60 shadow-[0_14px_32px_rgba(0,0,0,0.65),0_0_18px_rgba(0,240,255,0.28)] scale-[1.02] cursor-grabbing'
           : isDragging
-            ? 'opacity-35 border-dashed border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/30 bg-[#171029]/60 scale-[0.99]'
+            ? 'opacity-30 border-dashed border-[#00F0FF]/55 bg-[#140D24]/55'
             : isPressHolding
-              ? 'border-[#00F0FF]/55 bg-[#22163E]/95 scale-[0.993] cursor-pointer'
+              ? 'border-[#00F0FF]/55 bg-[#22163E]/95 cursor-pointer'
               : isSelected
                 ? 'bg-gradient-to-r from-[#FF2E97]/20 via-[#1E1436] to-[#00F0FF]/15 border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/25 shadow-[0_0_16px_rgba(0,240,255,0.12)] cursor-pointer'
                 : 'bg-[#171029]/85 border-white/[0.06] hover:border-[#FF2E97]/45 hover:bg-[#1E1535] cursor-pointer'
       }`}
     >
-      {/* Micro 3:4 Box Art Thumbnail: tap opens preview; hold & drag reorders/moves */}
-      <button
+      {/* Micro 3:4 Box Art Thumbnail: strictly a drag-and-drop handle on mobile */}
+      <div
         ref={!isOverlay ? setActivatorNodeRef : undefined}
-        type="button"
         data-cover-drag="true"
+        role="button"
+        tabIndex={-1}
         {...coverDragProps}
         onClick={(e) => {
           e.stopPropagation();
-          if (isOverlay || consumeSuppressedClick()) return;
-          (onPreview ?? onSelect)(game);
+          consumeSuppressedClick();
         }}
         onTouchStart={(e) => {
           lastTouchTimeRef.current = Date.now();
@@ -700,11 +715,11 @@ export function KanbanGameCard({
           userSelect: 'none',
           WebkitTouchCallout: 'none',
         }}
-        aria-label={`Tap to preview or hold to drag ${game.title}`}
-        title="Tap to preview · Hold to drag"
-        className={`relative w-[18px] shrink-0 rounded-[4px] focus:outline-none focus-visible:ring-1 focus-visible:ring-[#00F0FF] cursor-pointer transition-transform touch-none select-none [-webkit-user-select:none] [-webkit-touch-callout:none] active:scale-95 before:content-[''] before:absolute before:-inset-1.5 ${
+        aria-label={`Hold and drag ${game.title} to reorder`}
+        title="Hold to drag"
+        className={`relative w-[18px] shrink-0 rounded-[4px] touch-none select-none [-webkit-user-select:none] [-webkit-touch-callout:none] cursor-grab active:cursor-grabbing before:content-[''] before:absolute before:-inset-1.5 ${
           isOverlay
-            ? 'ring-2 ring-[#00F0FF] scale-105 shadow-[0_0_12px_rgba(0,240,255,0.55)]'
+            ? 'ring-2 ring-[#00F0FF] shadow-[0_0_12px_rgba(0,240,255,0.55)]'
             : ''
         }`}
       >
@@ -714,7 +729,7 @@ export function KanbanGameCard({
           customCoverUrl={game.customCoverUrl}
           className="rounded-[4px] border border-white/[0.1] shadow-sm pointer-events-none"
         />
-      </button>
+      </div>
 
       {/* Title (crisp white on mobile with regular weight 400) */}
       <h3 className="flex-1 min-w-0 truncate text-sm font-normal leading-tight text-white">

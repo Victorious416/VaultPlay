@@ -790,7 +790,7 @@ export function App() {
                   setPreviewRecommendedGame(null);
                   setSelectedGameId(game.id);
                   setInlineExpanded(false);
-                  setMobileDrawerMode('edit');
+                  setMobileDrawerMode('preview');
                   setMobilePreviewReturnToEdit(false);
                   setMobileDetailDrawerOpen(true);
                 }}

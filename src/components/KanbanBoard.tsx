@@ -4,8 +4,10 @@ import {
   KeyboardSensor,
   MouseSensor,
   TouchSensor,
+  closestCenter,
   closestCorners,
   pointerWithin,
+  rectIntersection,
   useSensor,
   useSensors,
   type CollisionDetection,
@@ -14,7 +16,7 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/core';
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   GAME_STATUSES,
   type CategorySortMode,
@@ -26,7 +28,11 @@ import {
 } from '../../shared/types';
 import { isNativeCapacitorApp } from '../api/client';
 import { moveOrReorderGames, sortGamesForCategory } from '../hooks/useLibrary';
-import { MOBILE_TOUCH_DRAG_ACTIVATION } from '../utils/longPress';
+import { shouldInsertAfterOnSameColumnDrop } from '../utils/gameRowLayout';
+import {
+  MOBILE_TOUCH_DRAG_ACTIVATION,
+  POST_GESTURE_CLICK_SUPPRESS_MS,
+} from '../utils/longPress';
 import { getVisibleCategoryStatuses } from '../utils/preferences';
 import { KanbanColumn } from './KanbanColumn';
 import { KanbanGameCard } from './KanbanGameCard';
@@ -59,14 +65,6 @@ interface KanbanBoardProps {
   onOpenAddModal?: () => void;
 }
 
-const customCollisionDetection: CollisionDetection = (args) => {
-  const pointerCollisions = pointerWithin(args);
-  if (pointerCollisions.length > 0) {
-    return pointerCollisions;
-  }
-  return closestCorners(args);
-};
-
 export function KanbanBoard({
   allGames,
   filteredIds,
@@ -96,6 +94,8 @@ export function KanbanBoard({
   const [dragStartStatus, setDragStartStatus] = useState<GameStatus | null>(null);
   const [draftGames, setDraftGames] = useState<GameItem[] | null>(null);
   const [activeOverStatus, setActiveOverStatus] = useState<GameStatus | null>(null);
+  const isDraggingRef = useRef(false);
+  const suppressClickUntilRef = useRef(0);
   const [isMobileView, setIsMobileView] = useState<boolean>(() => {
     if (isNativeCapacitorApp()) return true;
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
@@ -158,6 +158,49 @@ export function KanbanBoard({
     []
   );
 
+  // Scope collisions to card items inside the hovered column so passing over 2px row gaps
+  // never falls back to the parent column droppable and causes bottom-of-list flicker.
+  const collisionDetection: CollisionDetection = useCallback(
+    (args) => {
+      const pointerHits = pointerWithin(args);
+      const primaryHits =
+        pointerHits.length > 0
+          ? pointerHits
+          : (() => {
+              const rectHits = rectIntersection(args);
+              return rectHits.length > 0 ? rectHits : closestCorners(args);
+            })();
+
+      const firstHitId = primaryHits[0]?.id;
+      const target = resolveTarget(workingGames, firstHitId);
+      if (!target) {
+        return primaryHits;
+      }
+
+      if (target.status === 'paused_dropped' && pausedColumnCollapsed) {
+        return [{ id: target.status }];
+      }
+
+      const gameById = new Map(workingGames.map((g) => [g.id, g]));
+      const columnCardContainers = args.droppableContainers.filter((container) => {
+        const cid = String(container.id);
+        if (STATUS_KEYS.has(cid)) return false;
+        const g = gameById.get(cid);
+        return Boolean(g && g.status === target.status && filteredIds.has(g.id));
+      });
+
+      if (columnCardContainers.length === 0) {
+        return [{ id: target.status }];
+      }
+
+      return closestCenter({
+        ...args,
+        droppableContainers: columnCardContainers,
+      });
+    },
+    [workingGames, filteredIds, pausedColumnCollapsed, resolveTarget]
+  );
+
   const handleDragStart = (event: DragStartEvent) => {
     const id = String(event.active.id);
     const current = allGames.find((g) => g.id === id);
@@ -177,6 +220,7 @@ export function KanbanBoard({
       ];
     }
 
+    isDraggingRef.current = true;
     setActiveId(id);
     setDragStartStatus(startStatus);
     setDraftGames(snapshot);
@@ -193,17 +237,25 @@ export function KanbanBoard({
       const target = resolveTarget(source, over.id);
       if (!target) return source;
 
-      setActiveOverStatus(target.status);
+      setActiveOverStatus((prevStatus) =>
+        prevStatus === target.status ? prevStatus : target.status
+      );
 
       const dragged = source.find((g) => g.id === activeKey);
       if (!dragged) return source;
 
-      // Vertical midpoint check for dragging rows up or down
+      // Let SortableContext displace same-column siblings purely via CSS translate3d
+      // without mutating draftGames on every touchmove (eliminates midpoint oscillation).
+      if (dragged.status === target.status) {
+        return source;
+      }
+
+      const activeRect = active.rect.current.translated;
+      const overRect = event.over?.rect;
       const isBelowOver =
-        Boolean(event.over?.rect) &&
-        Boolean(active.rect.current.translated) &&
-        active.rect.current.translated!.top >
-          event.over!.rect.top + event.over!.rect.height / 2;
+        Boolean(activeRect && overRect) &&
+        activeRect!.top + activeRect!.height / 2 >
+          overRect!.top + overRect!.height / 2;
 
       return moveOrReorderGames(
         source,
@@ -223,17 +275,45 @@ export function KanbanBoard({
     if (over) {
       const target = resolveTarget(finalGames, over.id);
       if (target) {
-        const isBelowOver =
-          Boolean(over.rect) &&
-          Boolean(active.rect.current.translated) &&
-          active.rect.current.translated!.top > over.rect.top + over.rect.height / 2;
-        finalGames = moveOrReorderGames(
-          finalGames,
-          activeKey,
-          target.status,
-          target.overGameId,
-          isBelowOver
-        );
+        const effectiveTargetSort =
+          dragStartStatus === target.status
+            ? 'manual'
+            : categorySorts?.[target.status] ?? 'manual';
+        const orderedInTarget = sortGamesForCategory(
+          finalGames.filter((g) => g.status === target.status),
+          effectiveTargetSort
+        ).map((g) => g.id);
+
+        const activeRect = active.rect.current.translated;
+        const overRect = over.rect;
+        const fallbackBelow =
+          Boolean(activeRect && overRect) &&
+          activeRect!.top + activeRect!.height / 2 >
+            overRect.top + overRect.height / 2;
+
+        if (target.overGameId && target.overGameId !== activeKey) {
+          const insertAfter = shouldInsertAfterOnSameColumnDrop(
+            orderedInTarget,
+            activeKey,
+            target.overGameId,
+            fallbackBelow
+          );
+          finalGames = moveOrReorderGames(
+            finalGames,
+            activeKey,
+            target.status,
+            target.overGameId,
+            insertAfter
+          );
+        } else if (target.overGameId === null) {
+          finalGames = moveOrReorderGames(
+            finalGames,
+            activeKey,
+            target.status,
+            null,
+            false
+          );
+        }
 
         if (
           dragStartStatus &&
@@ -245,6 +325,8 @@ export function KanbanBoard({
       }
     }
 
+    isDraggingRef.current = false;
+    suppressClickUntilRef.current = Date.now() + POST_GESTURE_CLICK_SUPPRESS_MS;
     setActiveId(null);
     setDragStartStatus(null);
     setDraftGames(null);
@@ -253,6 +335,8 @@ export function KanbanBoard({
   };
 
   const handleDragCancel = () => {
+    isDraggingRef.current = false;
+    suppressClickUntilRef.current = Date.now() + POST_GESTURE_CLICK_SUPPRESS_MS;
     setActiveId(null);
     setDragStartStatus(null);
     setDraftGames(null);
@@ -293,13 +377,22 @@ export function KanbanBoard({
   return (
     <DndContext
       sensors={sensors}
-      collisionDetection={customCollisionDetection}
+      collisionDetection={collisionDetection}
       onDragStart={handleDragStart}
       onDragOver={handleDragOver}
       onDragEnd={handleDragEnd}
       onDragCancel={handleDragCancel}
     >
-      <div className="shrink-0 min-w-0 flex flex-col gap-1.5 pb-1">
+      <div
+        onClickCapture={(e) => {
+          if (isDraggingRef.current || Date.now() < suppressClickUntilRef.current) {
+            suppressClickUntilRef.current = 0;
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
+        className="shrink-0 min-w-0 flex flex-col gap-1.5 pb-1"
+      >
         {visibleStatuses.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/[0.12] bg-[#120C21]/75 px-5 py-10 text-center">
             <p className="text-sm font-semibold text-slate-200">
@@ -358,6 +451,7 @@ export function KanbanBoard({
                 isPausedColumn={isPaused}
                 isCollapsed={isPaused && pausedColumnCollapsed}
                 isActiveDropTarget={activeId !== null && activeOverStatus === statusMeta.key}
+                activeDragId={activeId}
                 onChangeSortMode={(mode) => onChangeCategorySort(statusMeta.key, mode)}
                 onToggleCollapse={isPaused ? onTogglePausedCollapsed : undefined}
                 onSelectGame={onSelectGame}
@@ -375,9 +469,12 @@ export function KanbanBoard({
         )}
       </div>
 
-      <DragOverlay dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }}>
+      <DragOverlay
+        adjustScale={false}
+        dropAnimation={{ duration: 180, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }}
+      >
         {activeGame ? (
-          <div className={layoutMode === 'covers' ? 'w-[104px] sm:w-[140px]' : 'w-full'}>
+          <div className="h-full w-full">
             <KanbanGameCard
               game={activeGame}
               layoutMode={layoutMode}

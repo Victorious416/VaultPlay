@@ -15,6 +15,7 @@ import {
   type RatingSystem,
   type Sentiment,
 } from '../../shared/types';
+import { resolveColumnVisibleGames } from '../utils/gameRowLayout';
 import { KanbanGameCard } from './KanbanGameCard';
 
 const GROUP_VISIBLE_LIMIT = 6;
@@ -33,6 +34,7 @@ interface KanbanColumnProps {
   isPausedColumn?: boolean;
   isCollapsed?: boolean;
   isActiveDropTarget: boolean;
+  activeDragId?: string | null;
   onChangeSortMode: (mode: CategorySortMode) => void;
   onToggleCollapse?: () => void;
   onSelectGame: (game: GameItem) => void;
@@ -59,6 +61,7 @@ export function KanbanColumn({
   isPausedColumn = false,
   isCollapsed = false,
   isActiveDropTarget,
+  activeDragId = null,
   onChangeSortMode,
   onToggleCollapse,
   onSelectGame,
@@ -91,8 +94,12 @@ export function KanbanColumn({
   }, [games.length, visibleLimit]);
 
   const hasOverflow = games.length > visibleLimit;
-  const visibleGames =
-    hasOverflow && !isListExpanded ? games.slice(0, visibleLimit) : games;
+  const visibleGames = resolveColumnVisibleGames(
+    games,
+    visibleLimit,
+    isListExpanded,
+    activeDragId
+  );
   const hiddenCount = games.length - visibleLimit;
 
   // Slim collapsed bar for Paused / Dropped (remains a valid drop target!)
@@ -235,7 +242,7 @@ export function KanbanColumn({
         >
           {visibleGames.length === 0 ? (
             <div
-              className={`flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-dashed px-4 text-center transition-colors ${
+              className={`flex h-[36px] sm:h-[38px] w-full items-center justify-center gap-2 rounded-lg border border-dashed px-4 text-center transition-colors ${
                 highlighted
                   ? 'border-[#00F0FF]/60 bg-[#00F0FF]/10 text-[#00F0FF]'
                   : 'border-white/[0.08] text-slate-500'

@@ -66,6 +66,8 @@ import {
   DESKTOP_GAME_ROW_LAYOUT,
   getDesktopGameRowGridClass,
   getDesktopPlatformClusterClass,
+  resolveColumnVisibleGames,
+  shouldInsertAfterOnSameColumnDrop,
   shouldShowDesktopPlatinumToggle,
 } from '../src/utils/gameRowLayout.js';
 import {
@@ -1708,6 +1710,38 @@ describe('16. Shared Desktop Game List Row Layout Tokens', () => {
     expect(shouldShowDesktopPlatinumToggle('in_queue')).toBe(false);
     expect(shouldShowDesktopPlatinumToggle('upcoming')).toBe(false);
     expect(shouldShowDesktopPlatinumToggle('paused_dropped')).toBe(false);
+
+    // Locked desktop row height & zero scale distortion during drags
+    expect(DESKTOP_GAME_ROW_LAYOUT.rowBase).toContain('h-[38px]');
+    expect(DESKTOP_GAME_ROW_LAYOUT.rowBase).toContain('transition-colors');
+    expect(DESKTOP_GAME_ROW_LAYOUT.rowStates.dragging).not.toContain('scale-');
+
+    // Collapsed overflow keeps active dragged card mounted without increasing list height
+    const items = Array.from({ length: 8 }, (_, idx) => ({ id: `g${idx}` }));
+    expect(resolveColumnVisibleGames(items, 6, false).map((g) => g.id)).toEqual([
+      'g0',
+      'g1',
+      'g2',
+      'g3',
+      'g4',
+      'g5',
+    ]);
+    expect(resolveColumnVisibleGames(items, 6, false, 'g7').map((g) => g.id)).toEqual([
+      'g0',
+      'g1',
+      'g2',
+      'g3',
+      'g4',
+      'g7',
+    ]);
+    expect(resolveColumnVisibleGames(items, 6, true, 'g7')).toHaveLength(8);
+
+    // Same-column drop insertion parity matches @dnd-kit/sortable arrayMove semantics
+    const colOrder = ['a', 'b', 'c', 'd'];
+    expect(shouldInsertAfterOnSameColumnDrop(colOrder, 'a', 'c', false)).toBe(true);
+    expect(shouldInsertAfterOnSameColumnDrop(colOrder, 'd', 'b', true)).toBe(false);
+    expect(shouldInsertAfterOnSameColumnDrop(colOrder, 'x', 'b', true)).toBe(true);
+    expect(shouldInsertAfterOnSameColumnDrop(colOrder, 'x', 'b', false)).toBe(false);
   });
 });
 

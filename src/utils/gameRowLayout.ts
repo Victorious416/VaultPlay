@@ -6,7 +6,7 @@ import type { GameStatus, RatingSystem } from '../../shared/types';
  */
 export const DESKTOP_GAME_ROW_LAYOUT = {
   rowBase:
-    'group relative grid min-h-[38px] w-full items-center gap-2 rounded-lg border px-2 py-1 transition-all select-none',
+    'group relative grid h-[38px] w-full items-center gap-2 rounded-lg border px-2 transition-colors select-none',
   gridCols: {
     default: 'grid-cols-[minmax(0,1fr)_112px_92px_64px_20px]',
     stars: 'grid-cols-[minmax(0,1fr)_112px_92px_108px_20px]',
@@ -14,8 +14,7 @@ export const DESKTOP_GAME_ROW_LAYOUT = {
   rowStates: {
     overlay:
       'bg-[#231742]/95 border-[#00F0FF] ring-2 ring-[#00F0FF]/55 shadow-[0_14px_32px_rgba(0,240,255,0.28)] scale-[1.015] cursor-grabbing',
-    dragging:
-      'opacity-35 border-dashed border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/30 bg-[#171029]/60 scale-[0.99]',
+    dragging: 'opacity-30 border-dashed border-[#00F0FF]/55 bg-[#140D24]/55',
     selected:
       'bg-gradient-to-r from-[#FF2E97]/20 via-[#1E1436] to-[#00F0FF]/15 border-[#00F0FF]/60 ring-1 ring-[#00F0FF]/25 shadow-[0_0_16px_rgba(0,240,255,0.12)] cursor-pointer',
     idle:
@@ -76,4 +75,46 @@ export function getDesktopPlatformClusterClass(platformCount: number): string {
  */
 export function shouldShowDesktopPlatinumToggle(status: GameStatus): boolean {
   return status === 'completed';
+}
+
+/**
+ * Slices a collapsed category list to `visibleLimit` while keeping an actively
+ * dragged item mounted so cross-column transfers don't collapse or shift height.
+ */
+export function resolveColumnVisibleGames<T extends { id: string }>(
+  games: readonly T[],
+  visibleLimit: number,
+  isListExpanded: boolean,
+  activeDragId: string | null = null
+): readonly T[] {
+  if (games.length <= visibleLimit || isListExpanded) {
+    return games;
+  }
+  const sliced = games.slice(0, visibleLimit);
+  if (!activeDragId || sliced.some((g) => g.id === activeDragId)) {
+    return sliced;
+  }
+  const activeGame = games.find((g) => g.id === activeDragId);
+  if (!activeGame) {
+    return sliced;
+  }
+  return [...games.slice(0, Math.max(0, visibleLimit - 1)), activeGame];
+}
+
+/**
+ * Determines whether dropping `activeId` onto `overId` inside the same column
+ * should insert after `overId`, matching `@dnd-kit/sortable`'s `arrayMove` parity.
+ */
+export function shouldInsertAfterOnSameColumnDrop(
+  orderedColumnIds: readonly string[],
+  activeId: string,
+  overId: string,
+  fallbackBelow: boolean
+): boolean {
+  const oldIndex = orderedColumnIds.indexOf(activeId);
+  const newIndex = orderedColumnIds.indexOf(overId);
+  if (oldIndex !== -1 && newIndex !== -1) {
+    return oldIndex < newIndex;
+  }
+  return fallbackBelow;
 }
