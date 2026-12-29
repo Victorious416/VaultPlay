@@ -34,6 +34,74 @@ export interface IgdbRawGame {
   hypes?: number;
   total_rating?: number;
   total_rating_count?: number;
+  similar_games?: Array<number | { id?: number }>;
+}
+
+export const UPCOMING_RECOMMENDATIONS_LIMIT = 70;
+export const TRENDING_RECOMMENDATIONS_LIMIT = 70;
+export const ACCLAIMED_RECOMMENDATIONS_LIMIT = 60;
+export const SIMILAR_GAMES_BATCH_LIMIT = 25;
+export const MAX_SIMILAR_GAME_IDS = 15;
+export const RECOMMENDATION_MAX_RELEASE_AGE_YEARS = 5;
+
+export interface RecommendationReleaseWindowOptions {
+  nowMs?: number;
+  minReleaseMs?: number;
+  requireReleaseDate?: boolean;
+}
+
+/**
+ * Computes the rolling release-date cutoff (UTC midnight, N years before `nowMs`)
+ * so IGDB cache keys stay stable throughout the day while excluding older titles.
+ */
+export function getRecommendationMinReleaseMs(
+  nowMs = Date.now(),
+  maxAgeYears = RECOMMENDATION_MAX_RELEASE_AGE_YEARS
+): number {
+  const now = new Date(nowMs);
+  return Date.UTC(now.getUTCFullYear() - maxAgeYears, now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0);
+}
+
+export function getRecommendationMinReleaseUnixSec(
+  nowMs = Date.now(),
+  maxAgeYears = RECOMMENDATION_MAX_RELEASE_AGE_YEARS
+): number {
+  return Math.floor(getRecommendationMinReleaseMs(nowMs, maxAgeYears) / 1000);
+}
+
+/**
+ * Checks whether a candidate game falls within the rolling 5-year release window
+ * (plus any future upcoming release). When `requireReleaseDate` is true, undated
+ * games are rejected so obscure legacy titles cannot slip through.
+ */
+export function isWithinRecommendationReleaseWindow(
+  game: Pick<RecommendedGame, 'firstReleaseTimestamp' | 'releaseYear' | 'releaseDateHuman'>,
+  options: RecommendationReleaseWindowOptions = {}
+): boolean {
+  const nowMs = options.nowMs ?? Date.now();
+  const minReleaseMs = options.minReleaseMs ?? getRecommendationMinReleaseMs(nowMs);
+
+  if (typeof game.firstReleaseTimestamp === 'number' && Number.isFinite(game.firstReleaseTimestamp)) {
+    return game.firstReleaseTimestamp >= minReleaseMs;
+  }
+
+  if (options.requireReleaseDate) {
+    return false;
+  }
+
+  const minReleaseYear = new Date(minReleaseMs).getUTCFullYear();
+  if (typeof game.releaseYear === 'number' && Number.isFinite(game.releaseYear)) {
+    return game.releaseYear >= minReleaseYear;
+  }
+
+  if (typeof game.releaseDateHuman === 'string') {
+    const match = game.releaseDateHuman.match(/\b(19\d{2}|20\d{2})\b/);
+    if (match) {
+      return Number(match[1]) >= minReleaseYear;
+    }
+  }
+
+  return true;
 }
 
 const CANONICAL_ORDER: PlatformKey[] = PLATFORMS.map((p) => p.key);
@@ -124,21 +192,75 @@ export function buildIgdbSearchQuery(sanitizedQuery: string): string {
   return `search "${sanitizedQuery}"; fields name, summary, videos.video_id, cover.image_id, platforms.name, platforms.abbreviation, first_release_date, release_dates.human; limit 12;`;
 }
 
+export function extractSimilarGameIds(
+  raw?: Array<number | { id?: number }>
+): number[] {
+  if (!Array.isArray(raw)) return [];
+  const ids: number[] = [];
+  for (const entry of raw) {
+    const numId =
+      typeof entry === 'number'
+        ? entry
+        : entry && typeof entry === 'object' && typeof entry.id === 'number'
+          ? entry.id
+          : null;
+    if (typeof numId === 'number' && Number.isInteger(numId) && numId > 0) {
+      if (!ids.includes(numId)) {
+        ids.push(numId);
+        if (ids.length >= MAX_SIMILAR_GAME_IDS) break;
+      }
+    }
+  }
+  return ids;
+}
+
+const RECOMMENDATION_FIELDS =
+  'fields name, summary, videos.video_id, cover.image_id, genres.name, platforms.id, platforms.name, platforms.abbreviation, first_release_date, release_dates.human, hypes, total_rating, total_rating_count, similar_games;';
+
+function normalizeBatchIds(igdbIds: readonly number[], maxCount: number): number[] {
+  const unique = new Set<number>();
+  for (const rawId of igdbIds) {
+    if (typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0) {
+      unique.add(rawId);
+    }
+  }
+  return Array.from(unique).sort((a, b) => a - b).slice(0, maxCount);
+}
+
 export function buildIgdbRecommendationsQuery(
   mode: Exclude<RecommendationMode, 'combined'>,
   nowMs = Date.now()
 ): string {
   const nowSec = Math.floor(nowMs / 1000);
-  const fields =
-    'fields name, summary, videos.video_id, cover.image_id, genres.name, platforms.id, platforms.name, platforms.abbreviation, first_release_date, release_dates.human, hypes, total_rating, total_rating_count;';
 
   if (mode === 'upcoming') {
     const next12MonthsSec = nowSec + 365 * 24 * 60 * 60;
-    return `${fields} where platforms = (6, 130, 167) & cover != null & first_release_date > ${nowSec} & first_release_date <= ${next12MonthsSec} & hypes != null; sort hypes desc; limit 30;`;
+    return `${RECOMMENDATION_FIELDS} where platforms = (6, 130, 167) & cover != null & first_release_date > ${nowSec} & first_release_date <= ${next12MonthsSec} & hypes != null; sort hypes desc; limit ${UPCOMING_RECOMMENDATIONS_LIMIT};`;
+  }
+
+  if (mode === 'acclaimed') {
+    const minReleaseSec = getRecommendationMinReleaseUnixSec(nowMs);
+    return `${RECOMMENDATION_FIELDS} where platforms = (6, 130, 167) & cover != null & first_release_date >= ${minReleaseSec} & total_rating >= 80 & total_rating_count >= 15 & total_rating_count <= 300; sort total_rating desc; limit ${ACCLAIMED_RECOMMENDATIONS_LIMIT};`;
   }
 
   const last90DaysSec = nowSec - 90 * 24 * 60 * 60;
-  return `${fields} where platforms = (6, 130, 167) & cover != null & first_release_date >= ${last90DaysSec} & first_release_date <= ${nowSec} & total_rating_count > 10 & total_rating != null; sort total_rating desc; limit 30;`;
+  return `${RECOMMENDATION_FIELDS} where platforms = (6, 130, 167) & cover != null & first_release_date >= ${last90DaysSec} & first_release_date <= ${nowSec} & total_rating_count > 10 & total_rating != null; sort total_rating desc; limit ${TRENDING_RECOMMENDATIONS_LIMIT};`;
+}
+
+export function buildIgdbSeedMetadataQuery(igdbIds: readonly number[]): string | null {
+  const ids = normalizeBatchIds(igdbIds, SIMILAR_GAMES_BATCH_LIMIT);
+  if (ids.length === 0) return null;
+  return `fields id, name, genres.name, similar_games; where id = (${ids.join(', ')}); limit ${ids.length};`;
+}
+
+export function buildIgdbGamesByIdsQuery(
+  igdbIds: readonly number[],
+  nowMs = Date.now()
+): string | null {
+  const ids = normalizeBatchIds(igdbIds, SIMILAR_GAMES_BATCH_LIMIT);
+  if (ids.length === 0) return null;
+  const minReleaseSec = getRecommendationMinReleaseUnixSec(nowMs);
+  return `${RECOMMENDATION_FIELDS} where id = (${ids.join(', ')}) & cover != null & first_release_date >= ${minReleaseSec}; limit ${SIMILAR_GAMES_BATCH_LIMIT};`;
 }
 
 export function buildIgdbPreviewMediaQuery(opts: {
@@ -268,6 +390,8 @@ export function mapIgdbRecommendations(rawGames: IgdbRawGame[]): RecommendedGame
       )
     );
 
+    const similarGameIds = extractSimilarGameIds(game.similar_games);
+
     mapped.push({
       igdbId: game.id,
       externalId: `igdb:${game.id}`,
@@ -289,6 +413,7 @@ export function mapIgdbRecommendations(rawGames: IgdbRawGame[]): RecommendedGame
           : null,
       summary: game.summary?.trim() || null,
       videoUrl: videoId ? `https://www.youtube.com/watch?v=${videoId}` : null,
+      ...(similarGameIds.length > 0 ? { similarGameIds } : {}),
     });
   }
   return mapped;

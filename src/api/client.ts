@@ -1,20 +1,25 @@
 import { Capacitor } from '@capacitor/core';
+import { isWithinRecommendationReleaseWindow } from '../../shared/igdbMapping';
 import type {
   CatalogSearchResponse,
+  GameItem,
   IgdbStatusResponse,
   LibraryState,
   PreviewMediaResponse,
   RecommendationMode,
   RecommendationsResponse,
+  RecommendedGame,
   SetupStatusResponse,
 } from '../../shared/types';
 import { auth, functions, isFirebaseConfigured } from '../lib/firebase';
 import {
   cloudCheckIgdbStatus,
+  cloudGetPersonalizedSignals,
   cloudGetPreviewMedia,
   cloudGetRecommendations,
   cloudSearchCatalog,
   cloudTestIgdbConnection,
+  type PersonalizedSignalsResult,
 } from './igdbCloudClient';
 
 export const API_BASE_URL_STORAGE_KEY = 'vaultplay_api_base_url';
@@ -309,7 +314,33 @@ export const apiClient = {
     return requestJson<RecommendationsResponse>(
       `/api/recommendations?mode=${encodeURIComponent(mode)}`,
       { signal }
-    );
+    ).then((res) => ({
+      ...res,
+      results: res.results.filter((g) =>
+        isWithinRecommendationReleaseWindow(g, {
+          requireReleaseDate: mode === 'acclaimed',
+        })
+      ),
+    }));
+  },
+
+  getPersonalizedSignals(
+    params: {
+      libraryGames: readonly GameItem[];
+      dismissedIds: readonly number[];
+      knownPoolGames?: readonly RecommendedGame[];
+    },
+    signal?: AbortSignal
+  ): Promise<PersonalizedSignalsResult> {
+    if (shouldUseCloudIgdbProxy()) {
+      return cloudGetPersonalizedSignals(params, signal);
+    }
+    return Promise.resolve({
+      similarGames: [],
+      anchorBySimilarId: {},
+      libraryGenresByIgdbId: {},
+      cached: false,
+    });
   },
 
   getPreviewMedia(

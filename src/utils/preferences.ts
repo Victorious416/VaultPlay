@@ -410,3 +410,17 @@ export function getScoreRatingBadgeClass(score: number): string {
   }
   return 'border-rose-400/50 bg-rose-500/20 text-rose-200';
 }
+
+export const UNRATED_SCORE_PILL_CLASS =
+  'border-slate-500/35 bg-[#0B0716]/75 text-slate-400 hover:border-slate-400/55 hover:bg-white/[0.06] hover:text-slate-200';
+
+/**
+ * Returns the color-coded rounded pill classes for a 10-point score trigger,
+ * matching mobile score badge tiers when rated and using a muted neutral slate pill when unrated.
+ */
+export function getTenPointPillClass(score: number | null | undefined): string {
+  if (typeof score === 'number' && Number.isFinite(score) && score >= 1) {
+    return `${getScoreRatingBadgeClass(score)} hover:brightness-110`;
+  }
+  return UNRATED_SCORE_PILL_CLASS;
+}

@@ -23,6 +23,13 @@ import {
 } from '../server/runtimePaths.js';
 import { LIBRARY_FILENAME, LibraryStorage } from '../server/storage.js';
 import { TwitchTokenManager, type FetchLike } from '../server/twitchAuth.js';
+import {
+  buildIgdbGamesByIdsQuery,
+  buildIgdbRecommendationsQuery,
+  getRecommendationMinReleaseMs,
+  getRecommendationMinReleaseUnixSec,
+  isWithinRecommendationReleaseWindow,
+} from '../shared/igdbMapping.js';
 import { normalizeLayoutMode, sanitizeLibraryPayload } from '../shared/librarySanitizer.js';
 import { LAYOUT_MODES, type GameItem, type LibraryState, type RecommendedGame } from '../shared/types.js';
 import {
@@ -36,12 +43,16 @@ import {
   validateApiBaseUrl,
 } from '../src/api/client.js';
 import {
+  SIMILAR_CACHE_STORAGE_KEY,
+  SIMILAR_CACHE_TTL_MS,
   cloudCheckIgdbStatus,
+  cloudGetPersonalizedSignals,
   cloudGetPreviewMedia,
   cloudGetRecommendations,
   cloudSearchCatalog,
   cloudTestIgdbConnection,
   resetIgdbCloudClientState,
+  selectTopAnchorLibraryGames,
 } from '../src/api/igdbCloudClient.js';
 import { formatFirebaseAuthError } from '../src/hooks/useAuth.js';
 import {
@@ -81,7 +92,10 @@ import {
   DEFAULT_DEVICE_PREFERENCES,
   DEFAULT_UI_ZOOM,
   DEVICE_PREFS_STORAGE_KEY_PREFIX,
+  UNRATED_SCORE_PILL_CLASS,
   clampUiZoomPercent,
+  getScoreRatingBadgeClass,
+  getTenPointPillClass,
   getVisibleCategoryStatuses,
   matchesNumericRatingFilter,
   normalizeDevicePreferences,
@@ -93,14 +107,20 @@ import {
   writeDevicePreferences,
 } from '../src/utils/preferences.js';
 import {
+  FRESHNESS_PRUNE_AGE_MS,
+  FRESHNESS_RECENT_WINDOW_MS,
+  buildForYouSpotlightDeck,
   buildShuffledSpotlightDeck,
   buildSmartSpotlightDeck,
+  buildTasteProfile,
+  computeFreshnessMultiplier,
   computeSmartCategoryCadence,
   computeSpotlightDragOffset,
   detectSwipeAxis,
   filterEligibleRecommendations,
   fisherYatesShuffle,
   formatGenreLabel,
+  pruneRecentlyShownMap,
   reconcileSpotlightDeck,
   resolveSpotlightSwipeAction,
 } from '../src/utils/recommendations.js';
@@ -968,7 +988,7 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
       expect(queries[0]).toContain('platforms = (6, 130, 167)');
       expect(queries[0]).toContain('cover != null');
       expect(queries[0]).toContain('sort hypes desc');
-      expect(queries[0]).toContain('limit 30');
+      expect(queries[0]).toContain('limit 70');
 
       const trRes = await fetch(`http://127.0.0.1:${port1}/recommendations?mode=trending`);
       expect(trRes.status).toBe(200);
@@ -982,14 +1002,23 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
       expect(queries[1]).toContain('platforms = (6, 130, 167)');
       expect(queries[1]).toContain('total_rating_count > 10');
       expect(queries[1]).toContain('sort total_rating desc');
-      expect(queries[1]).toContain('limit 30');
+      expect(queries[1]).toContain('limit 70');
+
+      // Acclaimed / Hidden Gems mode uses 60-item pool with 5-year cutoff and moderate rating count bounds
+      const accRes = await fetch(`http://127.0.0.1:${port1}/recommendations?mode=acclaimed`);
+      expect(accRes.status).toBe(200);
+      expect(queries[2]).toContain('first_release_date >=');
+      expect(queries[2]).toContain('total_rating >= 80');
+      expect(queries[2]).toContain('total_rating_count >= 15');
+      expect(queries[2]).toContain('total_rating_count <= 300');
+      expect(queries[2]).toContain('limit 60');
 
       // Second call hits memory cache
       const upCached = await (await fetch(`http://127.0.0.1:${port1}/recommendations?mode=upcoming`)).json() as {
         cached: boolean;
       };
       expect(upCached.cached).toBe(true);
-      expect(queries).toHaveLength(2);
+      expect(queries).toHaveLength(3);
 
       // Combined mode merges and deduplicates upcoming + trending straight from cache
       const combinedJson = (await (
@@ -1004,7 +1033,7 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
       expect(combinedJson.cached).toBe(true);
       expect(combinedJson.igdbConfigured).toBe(true);
       expect(combinedJson.results.map((g) => g.igdbId)).toEqual([9001, 8001]);
-      expect(queries).toHaveLength(2);
+      expect(queries).toHaveLength(3);
     } finally {
       await new Promise<void>((resolve) => server1.close(() => resolve()));
     }
@@ -1021,7 +1050,7 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
       };
       expect(reloaded.cached).toBe(true);
       expect(reloaded.results).toHaveLength(1);
-      expect(queries).toHaveLength(2);
+      expect(queries).toHaveLength(3);
 
       // Verify TTL expiry triggers a fresh fetch
       let fakeNow = Date.now();
@@ -1035,9 +1064,9 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
       fakeNow += DEFAULT_RECOMMENDATIONS_TTL_MS + 1000;
       const refreshed = await svc.getRecommendations('upcoming');
       expect(refreshed.cached).toBe(false);
-      expect(queries).toHaveLength(3);
+      expect(queries).toHaveLength(4);
 
-      // Verify stale v1 disk cache (missing schemaVersion: 2) is ignored and refreshed
+      // Verify stale v1 disk cache (missing schemaVersion: 3) is ignored and refreshed
       await fs.writeFile(
         path.join(dataDir, 'recommendations-cache.json'),
         JSON.stringify({
@@ -1053,7 +1082,7 @@ describe('10. Recommended Discovery Shelf API, 18h Cache & Shelf Helpers', () =>
       const afterV1 = await svc.getRecommendations('upcoming');
       expect(afterV1.cached).toBe(false);
       expect(afterV1.results[0].genres).toEqual(['Role-playing (RPG)', 'Adventure']);
-      expect(queries).toHaveLength(4);
+      expect(queries).toHaveLength(5);
     } finally {
       await new Promise<void>((resolve) => server2.close(() => resolve()));
       if (prevId !== undefined) process.env.IGDB_CLIENT_ID = prevId;
@@ -2351,6 +2380,15 @@ describe('20. Settings Upgrade: Layouts, Non-Destructive Ratings, Visibility & U
     expect(matchesNumericRatingFilter(game, 'ten_point', '8plus')).toBe(true);
     expect(matchesNumericRatingFilter(game, 'ten_point', '9plus')).toBe(false);
     expect(matchesNumericRatingFilter(game, 'ten_point', 'unrated')).toBe(false);
+
+    // 10-point desktop dropdown pill classes mirror mobile badge tiers + muted unrated pill
+    expect(getTenPointPillClass(10)).toBe(`${getScoreRatingBadgeClass(10)} hover:brightness-110`);
+    expect(getTenPointPillClass(9)).toBe(`${getScoreRatingBadgeClass(9)} hover:brightness-110`);
+    expect(getTenPointPillClass(7)).toBe(`${getScoreRatingBadgeClass(7)} hover:brightness-110`);
+    expect(getTenPointPillClass(5)).toBe(`${getScoreRatingBadgeClass(5)} hover:brightness-110`);
+    expect(getTenPointPillClass(3)).toBe(`${getScoreRatingBadgeClass(3)} hover:brightness-110`);
+    expect(getTenPointPillClass(null)).toBe(UNRATED_SCORE_PILL_CLASS);
+    expect(getTenPointPillClass(undefined)).toBe(UNRATED_SCORE_PILL_CLASS);
   });
 });
 
@@ -2414,8 +2452,10 @@ describe('21. igdbProxy Cloud Function Rate Limiting, Firestore Caching & 429 Ha
       MAX_REQUESTS_PER_MINUTE: number;
       RATE_LIMIT_WINDOW_MS: number;
       TTL_RECOMMENDATIONS_MS: number;
+      TTL_ACCLAIMED_MS: number;
       TTL_SEARCH_MS: number;
       TTL_GAME_DETAILS_MS: number;
+      MAX_SIMILAR_GAME_IDS: number;
       buildIgdbCacheKey: (endpoint: string, query: string) => string;
       classifyIgdbQueryTtl: (query: string) => { category: string; ttlMs: number };
       trimIgdbPayload: (raw: unknown) => Array<Record<string, unknown>>;
@@ -2452,14 +2492,22 @@ describe('21. igdbProxy Cloud Function Rate Limiting, Firestore Caching & 429 Ha
 
     expect(helpers.MAX_REQUESTS_PER_MINUTE).toBe(30);
     expect(helpers.TTL_RECOMMENDATIONS_MS).toBe(6 * 60 * 60 * 1000);
+    expect(helpers.TTL_ACCLAIMED_MS).toBe(24 * 60 * 60 * 1000);
     expect(helpers.TTL_SEARCH_MS).toBe(60 * 60 * 1000);
     expect(helpers.TTL_GAME_DETAILS_MS).toBe(24 * 60 * 60 * 1000);
+    expect(helpers.MAX_SIMILAR_GAME_IDS).toBe(15);
 
     expect(
       helpers.classifyIgdbQueryTtl(
-        'fields name; where platforms = (6, 130, 167) & first_release_date > 1798000000; sort hypes desc; limit 30;'
+        'fields name; where platforms = (6, 130, 167) & first_release_date > 1798000000; sort hypes desc; limit 70;'
       )
     ).toEqual({ category: 'recommendations', ttlMs: helpers.TTL_RECOMMENDATIONS_MS });
+
+    expect(
+      helpers.classifyIgdbQueryTtl(
+        'fields name; where platforms = (6, 130, 167) & cover != null & total_rating >= 80 & total_rating_count >= 15 & total_rating_count <= 300; sort total_rating desc; limit 60;'
+      )
+    ).toEqual({ category: 'acclaimed', ttlMs: helpers.TTL_ACCLAIMED_MS });
 
     expect(
       helpers.classifyIgdbQueryTtl('search "Elden Ring"; fields name; limit 12;')
@@ -2468,6 +2516,58 @@ describe('21. igdbProxy Cloud Function Rate Limiting, Firestore Caching & 429 Ha
     expect(
       helpers.classifyIgdbQueryTtl('where id = 119133; fields summary, videos.video_id; limit 1;')
     ).toEqual({ category: 'game_details', ttlMs: helpers.TTL_GAME_DETAILS_MS });
+
+    expect(
+      helpers.classifyIgdbQueryTtl(
+        'fields name, similar_games; where id = (303, 101, 202) & cover != null; limit 25;'
+      )
+    ).toEqual({ category: 'game_details', ttlMs: helpers.TTL_GAME_DETAILS_MS });
+
+    // Rolling 5-year queries still classify cleanly under 24h TTL and share cache keys all UTC day
+    const morningMs = Date.UTC(2026, 11, 29, 2, 10, 0);
+    const afternoonMs = Date.UTC(2026, 11, 29, 15, 30, 0);
+    const eveningMs = Date.UTC(2026, 11, 29, 22, 45, 0);
+
+    const acclaimedMorning = buildIgdbRecommendationsQuery('acclaimed', morningMs);
+    const acclaimedAfternoon = buildIgdbRecommendationsQuery('acclaimed', afternoonMs);
+    const acclaimedEvening = buildIgdbRecommendationsQuery('acclaimed', eveningMs);
+    expect(helpers.classifyIgdbQueryTtl(acclaimedAfternoon)).toEqual({
+      category: 'acclaimed',
+      ttlMs: helpers.TTL_ACCLAIMED_MS,
+    });
+    expect(helpers.buildIgdbCacheKey('games', acclaimedMorning)).toBe(
+      helpers.buildIgdbCacheKey('games', acclaimedEvening)
+    );
+
+    const similarMorning = buildIgdbGamesByIdsQuery([303, 101, 202], morningMs)!;
+    const similarAfternoon = buildIgdbGamesByIdsQuery([303, 101, 202], afternoonMs)!;
+    const similarEvening = buildIgdbGamesByIdsQuery([101, 202, 303], eveningMs)!;
+    expect(helpers.classifyIgdbQueryTtl(similarAfternoon)).toEqual({
+      category: 'game_details',
+      ttlMs: helpers.TTL_GAME_DETAILS_MS,
+    });
+    expect(helpers.buildIgdbCacheKey('games', similarMorning)).toBe(
+      helpers.buildIgdbCacheKey('games', similarEvening)
+    );
+
+    // Batched ID queries with the same set of IDs in different order share one cache key
+    expect(
+      helpers.buildIgdbCacheKey('games', 'fields name; where id = (303, 101, 202); limit 25;')
+    ).toBe(
+      helpers.buildIgdbCacheKey('games', 'fields name; where id = (101, 202, 303); limit 25;')
+    );
+
+    // trimIgdbPayload caps similar_games to 15 deduplicated positive integer IDs
+    const trimmed = helpers.trimIgdbPayload([
+      {
+        id: 1,
+        name: 'Anchor',
+        similar_games: [10, 20, 10, -5, { id: 30 }, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170],
+        extra: 'strip-me',
+      },
+    ]);
+    expect(trimmed[0].extra).toBeUndefined();
+    expect(trimmed[0].similar_games).toEqual([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150]);
 
     // Case-insensitive search terms share cache key
     expect(
@@ -2721,5 +2821,437 @@ describe('22. Hybrid/Covers Only, Legacy Mode Migration & Per-Device Preferences
       showRecommendations: false,
       uiZoomPercent: 130,
     });
+  });
+});
+
+describe('23. "For You" Taste Profile, Freshness Decay, Smart Mix & 7-Day Similar Cache', () => {
+  afterEach(() => {
+    resetIgdbCloudClientState();
+    vi.unstubAllGlobals();
+  });
+
+  function mkLibGame(overrides: Partial<GameItem> & { id: string; title: string }): GameItem {
+    return {
+      status: 'completed',
+      order: 0,
+      platforms: ['pc'],
+      coverUrl: null,
+      customCoverUrl: null,
+      firstReleaseTimestamp: null,
+      releaseDateHuman: null,
+      sentiment: null,
+      notes: '',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  function mkRec(overrides: Partial<RecommendedGame> & { igdbId: number; title: string }): RecommendedGame {
+    return {
+      externalId: `igdb:${overrides.igdbId}`,
+      coverUrl: `https://images.igdb.com/igdb/image/upload/t_cover_big_2x/co${overrides.igdbId}.jpg`,
+      platforms: ['pc'],
+      genres: [],
+      firstReleaseTimestamp: Date.UTC(2025, 5, 15),
+      releaseDateHuman: null,
+      releaseYear: null,
+      hypes: null,
+      totalRating: null,
+      totalRatingCount: null,
+      summary: null,
+      videoUrl: null,
+      ...overrides,
+    };
+  }
+
+  it('weights platform & genre affinity across Reactions, Stars, and 10-Point ratings', () => {
+    const library = [
+      mkLibGame({
+        id: 'l1',
+        igdbId: 1,
+        title: 'Love RPG',
+        status: 'now_playing',
+        platforms: ['playstation'],
+        sentiment: 'love',
+      }),
+      mkLibGame({
+        id: 'l2',
+        igdbId: 2,
+        title: 'Five Star Indie',
+        status: 'completed',
+        platinumed: true,
+        platforms: ['playstation'],
+        starRating: 5,
+      }),
+      mkLibGame({
+        id: 'l3',
+        igdbId: 3,
+        title: 'Nine Point Tactics',
+        status: 'completed',
+        platforms: ['pc'],
+        scoreRating: 9,
+      }),
+      mkLibGame({
+        id: 'l4',
+        igdbId: 4,
+        title: 'Disliked Shooter',
+        status: 'paused_dropped',
+        platforms: ['switch'],
+        sentiment: 'dislike',
+        starRating: 1,
+        scoreRating: 3,
+      }),
+    ];
+
+    const genreLookup: Record<number, string[]> = {
+      1: ['Role-playing (RPG)', 'Adventure'],
+      2: ['Indie'],
+      3: ['Turn-based strategy (TBS)'],
+      4: ['Shooter'],
+    };
+
+    const profile = buildTasteProfile(library, genreLookup);
+    expect(profile.hasPersonalSignals).toBe(true);
+    expect(profile.topPlatforms[0]).toBe('playstation');
+    expect(profile.genreWeights['rpg']).toBeGreaterThan(0);
+    expect(profile.genreWeights['indie']).toBeGreaterThan(0);
+    expect(profile.genreWeights['turn-based strategy']).toBeGreaterThan(0);
+    expect(profile.genreWeights['shooter']).toBeLessThan(0);
+  });
+
+  it('prunes freshness entries older than 14 days and deprioritizes games shown within 5 days', () => {
+    const nowMs = Date.UTC(2026, 11, 29);
+    const pruned = pruneRecentlyShownMap(
+      {
+        fresh: nowMs - 2 * 24 * 60 * 60 * 1000,
+        old_but_valid: nowMs - 10 * 24 * 60 * 60 * 1000,
+        expired: nowMs - FRESHNESS_PRUNE_AGE_MS - 1000,
+        bogus: 'not-a-number',
+      },
+      nowMs
+    );
+    expect(Object.keys(pruned).sort()).toEqual(['fresh', 'old_but_valid']);
+
+    expect(computeFreshnessMultiplier(undefined, nowMs)).toBe(1.0);
+    expect(computeFreshnessMultiplier(nowMs - FRESHNESS_RECENT_WINDOW_MS - 1000, nowMs)).toBe(1.0);
+    expect(computeFreshnessMultiplier(nowMs - 60_000, nowMs)).toBeLessThan(0.1);
+
+    // Unseen game always surfaces ahead of recently-shown games
+    const recFresh = mkRec({ igdbId: 500, title: 'Unseen Title', genres: ['Adventure'] });
+    const recSeen = mkRec({ igdbId: 501, title: 'Seen Yesterday', genres: ['Adventure'] });
+    const deck = buildForYouSpotlightDeck({
+      upcoming: [],
+      trending: [recSeen, recFresh],
+      acclaimed: [],
+      libraryGames: [],
+      dismissedIds: [],
+      recentlyShownMap: { '501': nowMs - 24 * 60 * 60 * 1000 },
+      rng: () => 0,
+      nowMs,
+    });
+    expect(deck.map((d) => d.igdbId)).toEqual([500, 501]);
+
+    // Graceful fallback when ALL candidates were recently shown
+    const allSeenDeck = buildForYouSpotlightDeck({
+      upcoming: [],
+      trending: [recSeen, recFresh],
+      acclaimed: [],
+      libraryGames: [],
+      dismissedIds: [],
+      recentlyShownMap: {
+        '500': nowMs - 2 * 24 * 60 * 60 * 1000,
+        '501': nowMs - 1 * 24 * 60 * 60 * 1000,
+      },
+      rng: () => 0.5,
+      nowMs,
+    });
+    expect(allSeenDeck).toHaveLength(2);
+  });
+
+  it('blends Smart Mix pools, excludes library IDs/titles & dismissed IDs, and emits concise reason tags', () => {
+    const library = [
+      mkLibGame({
+        id: 'fav',
+        igdbId: 10,
+        title: 'Metaphor: ReFantazio',
+        status: 'completed',
+        platforms: ['playstation'],
+        sentiment: 'love',
+        scoreRating: 10,
+      }),
+    ];
+
+    const upcoming = [
+      mkRec({ igdbId: 201, title: 'Next Big Release', platforms: ['pc'], genres: ['Racing'], hypes: 500 }),
+      mkRec({ igdbId: 999, title: 'Metaphor: ReFantazio', platforms: ['playstation'], genres: ['RPG'] }), // duplicate normalized title -> excluded
+    ];
+    const trending = [
+      mkRec({ igdbId: 202, title: 'Trending Action', platforms: ['pc'], genres: ['Fighting'], totalRating: 85 }),
+      mkRec({ igdbId: 203, title: 'Dismissed Hit', platforms: ['pc'], genres: ['RPG'], totalRating: 92 }),
+    ];
+    const acclaimed = [
+      mkRec({ igdbId: 301, title: 'Quiet Masterpiece', platforms: ['switch'], genres: ['Puzzle'], totalRating: 90, totalRatingCount: 80 }),
+      mkRec({ igdbId: 302, title: 'PlayStation RPG Match', platforms: ['playstation'], genres: ['Role-playing (RPG)'], totalRating: 88, totalRatingCount: 120 }),
+    ];
+    const similar = [
+      mkRec({ igdbId: 401, title: 'Persona Echoes', platforms: ['playstation'], genres: ['Role-playing (RPG)'], totalRating: 91 }),
+    ];
+
+    const deck = buildForYouSpotlightDeck({
+      upcoming,
+      trending,
+      acclaimed,
+      similar,
+      anchorBySimilarId: { 401: { title: 'Metaphor: ReFantazio', loved: true } },
+      libraryGames: library,
+      dismissedIds: [203],
+      libraryGenresByIgdbId: { 10: ['Role-playing (RPG)'] },
+      rng: () => 0.25,
+    });
+
+    const ids = deck.map((d) => d.igdbId);
+    expect(ids).not.toContain(999); // normalized title match excluded
+    expect(ids).not.toContain(203); // dismissed excluded
+    expect(new Set(ids)).toEqual(new Set([201, 202, 301, 302, 401]));
+
+    const byId = new Map(deck.map((d) => [d.igdbId, d]));
+    expect(byId.get(401)?.reason).toBe('Because you loved Metaphor: ReFantazio');
+    expect(byId.get(302)?.reason).toBe('Matches your PlayStation & RPG taste');
+    expect(byId.get(301)?.reason).toBe('Hidden Gem');
+    expect(byId.get(201)?.reason).toBe('Hot Upcoming');
+    expect(byId.get(202)?.reason).toBe('Trending Recent');
+
+    // Weighted randomness varies order across different RNG outputs
+    let s1 = 0.05;
+    let s2 = 0.92;
+    const deckA = buildForYouSpotlightDeck({
+      upcoming,
+      trending,
+      acclaimed,
+      similar,
+      anchorBySimilarId: { 401: { title: 'Metaphor: ReFantazio', loved: true } },
+      libraryGames: library,
+      dismissedIds: [203],
+      libraryGenresByIgdbId: { 10: ['Role-playing (RPG)'] },
+      rng: () => {
+        s1 = (s1 + 0.37) % 1;
+        return s1;
+      },
+    });
+    const deckB = buildForYouSpotlightDeck({
+      upcoming,
+      trending,
+      acclaimed,
+      similar,
+      anchorBySimilarId: { 401: { title: 'Metaphor: ReFantazio', loved: true } },
+      libraryGames: library,
+      dismissedIds: [203],
+      libraryGenresByIgdbId: { 10: ['Role-playing (RPG)'] },
+      rng: () => {
+        s2 = (s2 + 0.61) % 1;
+        return s2;
+      },
+    });
+    expect(deckA.map((d) => d.igdbId)).not.toEqual(deckB.map((d) => d.igdbId));
+  });
+
+  it('batches similar_games into one lookup and caches results in localStorage for 7 days', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+
+    const queries: string[] = [];
+    const mockCallable = vi.fn(async (payload: { endpoint: string; query: string }) => {
+      queries.push(payload.query);
+      if (payload.query.startsWith('fields id, name, genres.name, similar_games;')) {
+        return [
+          { id: 10, name: 'Loved Game', genres: [{ name: 'Role-playing (RPG)' }], similar_games: [77, 88, 10] },
+        ];
+      }
+      if (payload.query.includes('where id = (77)')) {
+        return [
+          {
+            id: 77,
+            name: 'Similar One',
+            cover: { image_id: 'co77' },
+            platforms: [{ id: 167, name: 'PlayStation 5' }],
+            genres: [{ name: 'Role-playing (RPG)' }],
+            first_release_date: Math.floor(Date.UTC(2024, 5, 1) / 1000),
+          },
+          {
+            id: 88,
+            name: 'Similar Two',
+            cover: { image_id: 'co88' },
+            platforms: [{ id: 6, name: 'PC' }],
+            genres: [{ name: 'Adventure' }],
+          },
+        ];
+      }
+      return [];
+    });
+
+    const lib = [
+      mkLibGame({
+        id: 'lib-10',
+        igdbId: 10,
+        title: 'Loved Game',
+        status: 'completed',
+        sentiment: 'love',
+      }),
+    ];
+
+    const nowMs = Date.UTC(2026, 11, 29);
+    expect(SIMILAR_CACHE_STORAGE_KEY).toBe('vaultplay:recommended:similarCache:v2');
+    const first = await cloudGetPersonalizedSignals(
+      { libraryGames: lib, dismissedIds: [88] },
+      undefined,
+      mockCallable,
+      nowMs
+    );
+    expect(first.cached).toBe(false);
+    expect(queries).toHaveLength(2); // 1 seed metadata + 1 batched similar lookup
+    expect(queries[1]).toContain('where id = (77)');
+    expect(queries[1]).toContain(`first_release_date >= ${getRecommendationMinReleaseUnixSec(nowMs)}`);
+    expect(first.similarGames.map((g) => g.igdbId)).toEqual([77]);
+    expect(store.has(SIMILAR_CACHE_STORAGE_KEY)).toBe(true);
+
+    // Within 7 days, serves straight from localStorage with 0 extra IGDB calls
+    const second = await cloudGetPersonalizedSignals(
+      { libraryGames: lib, dismissedIds: [88] },
+      undefined,
+      mockCallable,
+      nowMs + SIMILAR_CACHE_TTL_MS - 60_000
+    );
+    expect(second.cached).toBe(true);
+    expect(queries).toHaveLength(2);
+  });
+
+  it('enforces rolling 5-year release cutoff (allowing upcoming, excluding undated gems/similar, keeping old library games in taste profile)', () => {
+    const nowMs = Date.UTC(2026, 11, 29, 19, 45, 0);
+    const expectedCutoffMs = Date.UTC(2021, 11, 29, 0, 0, 0, 0);
+    expect(getRecommendationMinReleaseMs(nowMs)).toBe(expectedCutoffMs);
+    expect(getRecommendationMinReleaseUnixSec(nowMs)).toBe(Math.floor(expectedCutoffMs / 1000));
+
+    // Direct helper checks
+    expect(
+      isWithinRecommendationReleaseWindow(
+        { firstReleaseTimestamp: expectedCutoffMs, releaseYear: 2021, releaseDateHuman: 'Dec 2021' },
+        { nowMs, requireReleaseDate: true }
+      )
+    ).toBe(true);
+    expect(
+      isWithinRecommendationReleaseWindow(
+        { firstReleaseTimestamp: expectedCutoffMs - 1000, releaseYear: 2021, releaseDateHuman: 'Dec 2021' },
+        { nowMs, requireReleaseDate: true }
+      )
+    ).toBe(false);
+    expect(
+      isWithinRecommendationReleaseWindow(
+        { firstReleaseTimestamp: Date.UTC(2027, 4, 1), releaseYear: 2027, releaseDateHuman: 'May 2027' },
+        { nowMs, requireReleaseDate: true }
+      )
+    ).toBe(true);
+    expect(
+      isWithinRecommendationReleaseWindow(
+        { firstReleaseTimestamp: null, releaseYear: null, releaseDateHuman: 'TBA' },
+        { nowMs, requireReleaseDate: true }
+      )
+    ).toBe(false);
+    expect(
+      isWithinRecommendationReleaseWindow(
+        { firstReleaseTimestamp: null, releaseYear: null, releaseDateHuman: 'TBA' },
+        { nowMs, requireReleaseDate: false }
+      )
+    ).toBe(true);
+
+    // Older library games (1998, 2015) remain fully eligible for Taste Profile & anchor selection
+    const oldLibrary = [
+      mkLibGame({
+        id: 'old-1',
+        igdbId: 1001,
+        title: 'Classic JRPG 1998',
+        status: 'completed',
+        platinumed: true,
+        platforms: ['playstation'],
+        sentiment: 'love',
+        firstReleaseTimestamp: Date.UTC(1998, 10, 21),
+      }),
+      mkLibGame({
+        id: 'old-2',
+        igdbId: 1002,
+        title: 'Acclaimed RPG 2015',
+        status: 'completed',
+        platforms: ['pc'],
+        starRating: 5,
+        scoreRating: 10,
+        firstReleaseTimestamp: Date.UTC(2015, 4, 19),
+      }),
+    ];
+    const taste = buildTasteProfile(oldLibrary, {
+      1001: ['Role-playing (RPG)'],
+      1002: ['Role-playing (RPG)', 'Adventure'],
+    });
+    expect(taste.hasPersonalSignals).toBe(true);
+    expect(taste.genreWeights['rpg']).toBeGreaterThan(0);
+    expect(taste.topPlatforms).toContain('playstation');
+    expect(taste.topPlatforms).toContain('pc');
+    expect(selectTopAnchorLibraryGames(oldLibrary, 4).map((a) => a.igdbId)).toEqual([1001, 1002]);
+
+    // Smart Mix + filterEligibleRecommendations exclude >5yo & undated gems/similar while keeping recent + upcoming
+    const poolUpcoming = [
+      mkRec({ igdbId: 601, title: 'Future Hit 2027', firstReleaseTimestamp: Date.UTC(2027, 2, 10), releaseYear: 2027, releaseDateHuman: 'Mar 2027' }),
+      mkRec({ igdbId: 602, title: 'Undated TBA Upcoming', firstReleaseTimestamp: null, releaseYear: null, releaseDateHuman: 'TBA' }),
+      mkRec({ igdbId: 603, title: 'Ancient Year Only', firstReleaseTimestamp: null, releaseYear: 2015, releaseDateHuman: '2015' }),
+    ];
+    const poolTrending = [
+      mkRec({ igdbId: 604, title: 'Exact Boundary Release', firstReleaseTimestamp: expectedCutoffMs, releaseYear: 2021 }),
+      mkRec({ igdbId: 605, title: 'Old 2019 Release', firstReleaseTimestamp: Date.UTC(2019, 8, 1), releaseYear: 2019 }),
+    ];
+    const poolAcclaimed = [
+      mkRec({ igdbId: 606, title: 'Recent Gem 2024', firstReleaseTimestamp: Date.UTC(2024, 3, 15), totalRating: 89, totalRatingCount: 120 }),
+      mkRec({ igdbId: 607, title: 'Legacy Gem 2016', firstReleaseTimestamp: Date.UTC(2016, 1, 1), totalRating: 92, totalRatingCount: 150 }),
+      mkRec({ igdbId: 608, title: 'Undated Legacy Gem', firstReleaseTimestamp: null, releaseYear: null, releaseDateHuman: null, totalRating: 90, totalRatingCount: 90 }),
+    ];
+    const poolSimilar = [
+      mkRec({ igdbId: 609, title: 'Modern Sequel 2025', firstReleaseTimestamp: Date.UTC(2025, 1, 20), genres: ['Role-playing (RPG)'] }),
+      mkRec({ igdbId: 610, title: 'Old Prequel 2012', firstReleaseTimestamp: Date.UTC(2012, 9, 10), genres: ['Role-playing (RPG)'] }),
+      mkRec({ igdbId: 611, title: 'Undated Similar', firstReleaseTimestamp: null, releaseYear: null, releaseDateHuman: 'TBA' }),
+    ];
+
+    const filteredDirect = filterEligibleRecommendations(
+      [...poolUpcoming, ...poolTrending],
+      oldLibrary,
+      [],
+      { nowMs }
+    );
+    expect(new Set(filteredDirect.map((g) => g.igdbId))).toEqual(new Set([601, 602, 604]));
+
+    const smartDeck = buildForYouSpotlightDeck({
+      upcoming: poolUpcoming,
+      trending: poolTrending,
+      acclaimed: poolAcclaimed,
+      similar: poolSimilar,
+      anchorBySimilarId: {
+        609: { title: 'Classic JRPG 1998', loved: true },
+        610: { title: 'Classic JRPG 1998', loved: true },
+        611: { title: 'Classic JRPG 1998', loved: true },
+      },
+      libraryGames: oldLibrary,
+      dismissedIds: [],
+      libraryGenresByIgdbId: { 1001: ['Role-playing (RPG)'] },
+      nowMs,
+      rng: () => 0.3,
+    });
+    expect(new Set(smartDeck.map((e) => e.igdbId))).toEqual(new Set([601, 602, 604, 606, 609]));
   });
 });

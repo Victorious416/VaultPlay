@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isWithinRecommendationReleaseWindow } from '../../shared/igdbMapping.js';
 import type {
   RecommendationMode,
   RecommendationsResponse,
@@ -9,9 +10,10 @@ import type { ConfigStore } from '../configStore.js';
 import type { IgdbProvider } from './igdbProvider.js';
 
 export const DEFAULT_RECOMMENDATIONS_TTL_MS = 18 * 60 * 60 * 1000; // 18 hours
-const CACHE_SCHEMA_VERSION = 2;
+export const ACCLAIMED_RECOMMENDATIONS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const CACHE_SCHEMA_VERSION = 4;
 
-type SingleRecommendationMode = 'upcoming' | 'trending';
+type SingleRecommendationMode = 'upcoming' | 'trending' | 'acclaimed';
 
 interface CachedBucket {
   results: RecommendedGame[];
@@ -23,6 +25,7 @@ interface PersistedCacheFile {
   schemaVersion?: number;
   upcoming?: CachedBucket;
   trending?: CachedBucket;
+  acclaimed?: CachedBucket;
 }
 
 export interface RecommendationsServiceOptions {
@@ -82,7 +85,7 @@ export class RecommendationsService {
       if (parsed?.schemaVersion !== CACHE_SCHEMA_VERSION) {
         return;
       }
-      for (const mode of ['upcoming', 'trending'] as const) {
+      for (const mode of ['upcoming', 'trending', 'acclaimed'] as const) {
         const bucket = parsed?.[mode];
         if (
           bucket &&
@@ -123,11 +126,14 @@ export class RecommendationsService {
     await this.ensureDiskCacheLoaded();
 
     const now = this.nowFn();
+    const requireReleaseDate = mode === 'acclaimed';
     const existing = this.memoryCache.get(mode);
     if (existing && now < existing.expiresAt) {
       return {
         mode,
-        results: existing.results,
+        results: existing.results.filter((g) =>
+          isWithinRecommendationReleaseWindow(g, { nowMs: now, requireReleaseDate })
+        ),
         cached: true,
         fetchedAt: existing.fetchedAt,
         igdbConfigured: true,
@@ -135,17 +141,21 @@ export class RecommendationsService {
     }
 
     try {
-      const results = await this.igdbProvider.fetchRecommendations(
+      const rawResults = await this.igdbProvider.fetchRecommendations(
         mode,
         clientId,
         clientSecret,
         now
       );
+      const results = rawResults.filter((g) =>
+        isWithinRecommendationReleaseWindow(g, { nowMs: now, requireReleaseDate })
+      );
       const fetchedAt = new Date(now).toISOString();
+      const ttlMs = mode === 'acclaimed' ? ACCLAIMED_RECOMMENDATIONS_TTL_MS : this.ttlMs;
       this.memoryCache.set(mode, {
         results,
         fetchedAt,
-        expiresAt: now + this.ttlMs,
+        expiresAt: now + ttlMs,
       });
       await this.persistCacheToDisk();
 
@@ -183,7 +193,7 @@ export class RecommendationsService {
       };
     }
 
-    if (mode === 'upcoming' || mode === 'trending') {
+    if (mode === 'upcoming' || mode === 'trending' || mode === 'acclaimed') {
       return this.getSingleMode(mode, creds.clientId, creds.clientSecret);
     }
 

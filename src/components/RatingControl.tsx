@@ -1,6 +1,6 @@
-import { Heart, Star, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { ChevronDown, Heart, Star, ThumbsDown, ThumbsUp } from 'lucide-react';
 import type { RatingSystem, Sentiment } from '../../shared/types';
-import { getScoreRatingBadgeClass } from '../utils/preferences';
+import { getScoreRatingBadgeClass, getTenPointPillClass } from '../utils/preferences';
 import { SentimentToggle } from './SentimentToggle';
 
 const ACTIVE_SENTIMENT_META: Record<
@@ -115,6 +115,7 @@ interface RatingSelectorProps {
   starRating?: number | null;
   scoreRating?: number | null;
   variant: 'form' | 'inline-bar' | 'menu';
+  inlineBarSize?: 'sm' | 'md';
   onToggleSentiment: (sentiment: Exclude<Sentiment, null>) => void;
   onSetStarRating: (stars: number | null) => void;
   onSetScoreRating: (score: number | null) => void;
@@ -157,6 +158,7 @@ export function RatingSelector({
   starRating,
   scoreRating,
   variant,
+  inlineBarSize = 'sm',
   onToggleSentiment,
   onSetStarRating,
   onSetScoreRating,
@@ -256,28 +258,51 @@ export function RatingSelector({
   const activeScore = typeof scoreRating === 'number' ? scoreRating : null;
 
   if (variant === 'inline-bar') {
+    const pillColorClass = getTenPointPillClass(activeScore);
     return (
-      <select
-        aria-label="10-point rating"
-        value={activeScore ?? ''}
-        onChange={(e) => {
-          const val = e.target.value;
-          onSetScoreRating(val ? Number(val) : null);
-        }}
+      <div
+        className="relative inline-flex shrink-0 items-center"
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
-        className="h-5 rounded-md border border-transparent bg-transparent px-1 text-[11px] font-bold text-[#9CF7FF] [color-scheme:dark] focus:outline-none focus:ring-1 focus:ring-[#00F0FF] cursor-pointer"
       >
-        <option value="" className="bg-[#120C21] text-slate-400">
-          —/10
-        </option>
-        {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
-          <option key={n} value={n} className="bg-[#120C21] text-slate-100">
-            {n}/10
+        <select
+          aria-label="10-point rating"
+          title={activeScore !== null ? `Scored ${activeScore}/10` : 'Set 10-point score'}
+          value={activeScore ?? ''}
+          onChange={(e) => {
+            const val = e.target.value;
+            onSetScoreRating(val ? Number(val) : null);
+          }}
+          className={`appearance-none border text-center font-bold tabular-nums transition-all [color-scheme:dark] focus:outline-none focus:ring-1 focus:ring-[#00F0FF] cursor-pointer ${
+            inlineBarSize === 'md'
+              ? 'h-7 w-[66px] rounded-lg pl-2 pr-4 text-[11px]'
+              : 'h-[22px] w-[58px] rounded-md pl-1.5 pr-4 text-[10.5px]'
+          } ${pillColorClass}`}
+        >
+          <option
+            value=""
+            className="bg-[#120C21] text-slate-400"
+            style={{ backgroundColor: '#120C21', color: '#94A3B8' }}
+          >
+            —/10
           </option>
-        ))}
-      </select>
+          {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
+            <option
+              key={n}
+              value={n}
+              className="bg-[#120C21] text-slate-100"
+              style={{ backgroundColor: '#120C21', color: '#F1F5F9' }}
+            >
+              {n}/10
+            </option>
+          ))}
+        </select>
+        <ChevronDown
+          aria-hidden="true"
+          className="pointer-events-none absolute right-1 top-1/2 h-2.5 w-2.5 -translate-y-1/2 opacity-75"
+        />
+      </div>
     );
   }
 

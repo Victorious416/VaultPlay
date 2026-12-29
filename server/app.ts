@@ -307,12 +307,14 @@ export function createApiApp(options: ApiAppOptions = {}): Express {
         ? 'upcoming'
         : rawMode === 'trending'
           ? 'trending'
-          : rawMode === 'combined'
-            ? 'combined'
-            : null;
+          : rawMode === 'acclaimed'
+            ? 'acclaimed'
+            : rawMode === 'combined'
+              ? 'combined'
+              : null;
 
     if (!mode) {
-      res.status(400).json({ error: 'Invalid mode. Expected "upcoming", "trending", or "combined".' });
+      res.status(400).json({ error: 'Invalid mode. Expected "upcoming", "trending", "acclaimed", or "combined".' });
       return;
     }
 

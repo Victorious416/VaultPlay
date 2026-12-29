@@ -389,7 +389,7 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 sm:p-4 backdrop-blur-sm"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -411,9 +411,9 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-6">
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 space-y-5 sm:space-y-6">
           {/* Display, Layout & Ratings Section */}
-          <section className="space-y-4 rounded-2xl border border-[#00F0FF]/20 bg-[#171029] p-4">
+          <section className="space-y-4 rounded-2xl border border-[#00F0FF]/20 bg-[#171029] p-3.5 sm:p-4">
             <div className="flex items-center gap-2">
               <LayoutGrid className="w-4 h-4 text-[#00F0FF]" />
               <h3 className="text-sm font-semibold text-white">Display, Layout &amp; Ratings</h3>
@@ -438,14 +438,14 @@ export function SettingsModal({
                       type="button"
                       aria-pressed={active}
                       onClick={() => onChangeLayoutMode(opt.key)}
-                      className={`rounded-lg px-2 py-2 text-center transition-all ${
+                      className={`min-w-0 overflow-hidden rounded-lg px-2 py-2 text-center transition-all ${
                         active
                           ? 'bg-gradient-to-r from-[#FF2E97]/85 to-[#FF9F43]/85 text-white shadow'
                           : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
                       }`}
                     >
-                      <div className="text-xs font-semibold">{opt.label}</div>
-                      <div className={`text-[10px] ${active ? 'text-white/85' : 'text-slate-500'}`}>
+                      <div className="w-full max-w-full truncate text-xs font-semibold">{opt.label}</div>
+                      <div className={`w-full max-w-full text-[10px] ${active ? 'text-white/85' : 'text-slate-500'}`}>
                         {opt.description}
                       </div>
                     </button>
@@ -459,7 +459,7 @@ export function SettingsModal({
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 Rating System
               </label>
-              <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0B0716] p-1">
+              <div className="grid grid-cols-3 gap-1 sm:gap-1.5 rounded-xl border border-white/[0.08] bg-[#0B0716] p-1">
                 {RATING_SYSTEMS.map((opt) => {
                   const active = ratingSystem === opt.key;
                   return (
@@ -468,14 +468,20 @@ export function SettingsModal({
                       type="button"
                       aria-pressed={active}
                       onClick={() => onChangeRatingSystem(opt.key)}
-                      className={`rounded-lg px-2 py-2 text-center transition-all ${
+                      className={`flex h-full min-w-0 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-lg border px-1.5 sm:px-3 py-2 text-center transition-all ${
                         active
-                          ? 'border border-[#00F0FF]/45 bg-[#00F0FF]/20 text-white shadow'
-                          : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
+                          ? 'border-[#00F0FF]/45 bg-[#00F0FF]/20 text-white shadow'
+                          : 'border-transparent text-slate-400 hover:bg-white/[0.05] hover:text-slate-100'
                       }`}
                     >
-                      <div className="text-xs font-semibold">{opt.label}</div>
-                      <div className={`text-[10px] ${active ? 'text-cyan-100/85' : 'text-slate-500'}`}>
+                      <div className="w-full max-w-full truncate text-xs sm:text-sm font-semibold leading-tight">
+                        {opt.label}
+                      </div>
+                      <div
+                        className={`w-full max-w-full text-[11px] sm:text-xs leading-snug line-clamp-2 ${
+                          active ? 'text-cyan-100/85' : 'text-slate-500'
+                        }`}
+                      >
                         {opt.description}
                       </div>
                     </button>

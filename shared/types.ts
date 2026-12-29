@@ -158,7 +158,7 @@ export interface SetupStatusResponse {
   igdb: IgdbStatusResponse;
 }
 
-export type RecommendationMode = 'upcoming' | 'trending' | 'combined';
+export type RecommendationMode = 'upcoming' | 'trending' | 'acclaimed' | 'combined';
 
 export interface RecommendedGame {
   igdbId: number;
@@ -175,6 +175,7 @@ export interface RecommendedGame {
   totalRatingCount: number | null;
   summary: string | null;
   videoUrl: string | null;
+  similarGameIds?: number[];
 }
 
 export interface RecommendationsResponse {

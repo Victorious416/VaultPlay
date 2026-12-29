@@ -14,8 +14,10 @@ const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 60 seconds
 
 // Firestore response cache TTLs (configurable)
 const TTL_RECOMMENDATIONS_MS = 6 * 60 * 60 * 1000; // 6 hours
+const TTL_ACCLAIMED_MS = 24 * 60 * 60 * 1000; // 24 hours
 const TTL_SEARCH_MS = 60 * 60 * 1000; // 1 hour
 const TTL_GAME_DETAILS_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_SIMILAR_GAME_IDS = 15;
 
 // Bucket Unix-second release_date comparisons to 1-hour slices so sliding
 // recommendation queries share cache hits across devices and reloads.
@@ -100,6 +102,20 @@ function normalizeQueryForCache(rawQuery) {
       return `first_release_date ${op} ${bucketed}`;
     }
   );
+  normalized = normalized.replace(
+    /\bid\s*=\s*\(([\d,\s]+)\)/gi,
+    (_match, listStr) => {
+      const ids = Array.from(
+        new Set(
+          listStr
+            .split(",")
+            .map((s) => Number(s.trim()))
+            .filter((n) => Number.isInteger(n) && n > 0)
+        )
+      ).sort((a, b) => a - b);
+      return ids.length > 0 ? `id = (${ids.join(", ")})` : _match;
+    }
+  );
   return normalized;
 }
 
@@ -114,13 +130,22 @@ function buildIgdbCacheKey(endpoint, rawQuery) {
 function classifyIgdbQueryTtl(rawQuery) {
   const normalized = normalizeQueryForCache(rawQuery);
   if (
+    /\bwhere\b[^;]*\bid\s*=\s*(\([\d,\s]+\)|\d+)/i.test(normalized) ||
+    /\blimit\s+1\s*;/i.test(normalized)
+  ) {
+    return { category: "game_details", ttlMs: TTL_GAME_DETAILS_MS };
+  }
+  if (
+    (/\btotal_rating\s*>=\s*\d+/i.test(normalized) && !/\bfirst_release_date\b/i.test(normalized)) ||
+    /\btotal_rating_count\s*<=\s*\d+/i.test(normalized)
+  ) {
+    return { category: "acclaimed", ttlMs: TTL_ACCLAIMED_MS };
+  }
+  if (
     /\bsort\s+(hypes|total_rating|rating|follows|popularity)\b/i.test(normalized) ||
     /\bfirst_release_date\s*[<>]=?\s*\d+/i.test(normalized)
   ) {
     return { category: "recommendations", ttlMs: TTL_RECOMMENDATIONS_MS };
-  }
-  if (/\bwhere\s+id\s*=/i.test(normalized) || /\blimit\s+1\s*;/i.test(normalized)) {
-    return { category: "game_details", ttlMs: TTL_GAME_DETAILS_MS };
   }
   return { category: "search", ttlMs: TTL_SEARCH_MS };
 }
@@ -192,6 +217,26 @@ function trimIgdbPayload(rawPayload) {
       }
       if (typeof game.total_rating_count === "number" && Number.isFinite(game.total_rating_count)) {
         trimmed.total_rating_count = game.total_rating_count;
+      }
+      if (Array.isArray(game.similar_games)) {
+        const similarIds = [];
+        for (const entry of game.similar_games) {
+          const numId =
+            typeof entry === "number"
+              ? entry
+              : entry && typeof entry === "object" && typeof entry.id === "number"
+                ? entry.id
+                : null;
+          if (typeof numId === "number" && Number.isInteger(numId) && numId > 0) {
+            if (!similarIds.includes(numId)) {
+              similarIds.push(numId);
+              if (similarIds.length >= MAX_SIMILAR_GAME_IDS) break;
+            }
+          }
+        }
+        if (similarIds.length > 0) {
+          trimmed.similar_games = similarIds;
+        }
       }
       return trimmed;
     });
@@ -399,8 +444,10 @@ Object.defineProperty(exports, "_test", {
     MAX_REQUESTS_PER_MINUTE,
     RATE_LIMIT_WINDOW_MS,
     TTL_RECOMMENDATIONS_MS,
+    TTL_ACCLAIMED_MS,
     TTL_SEARCH_MS,
     TTL_GAME_DETAILS_MS,
+    MAX_SIMILAR_GAME_IDS,
     normalizeQueryForCache,
     buildIgdbCacheKey,
     classifyIgdbQueryTtl,

@@ -1059,18 +1059,32 @@ export function GameDetailDrawer({
                   </button>
                 )}
 
-                <div className="flex shrink-0 h-7 items-center rounded-lg border border-white/10 bg-[#090612]/80 px-1">
+                {ratingSystem === 'ten_point' ? (
                   <RatingSelector
                     ratingSystem={ratingSystem}
                     sentiment={game.sentiment}
                     starRating={game.starRating}
                     scoreRating={game.scoreRating}
                     variant="inline-bar"
+                    inlineBarSize="md"
                     onToggleSentiment={(val) => onToggleSentiment(game.id, val)}
                     onSetStarRating={(stars) => onSetStarRating?.(game.id, stars)}
                     onSetScoreRating={(score) => onSetScoreRating?.(game.id, score)}
                   />
-                </div>
+                ) : (
+                  <div className="flex shrink-0 h-7 items-center rounded-lg border border-white/10 bg-[#090612]/80 px-1">
+                    <RatingSelector
+                      ratingSystem={ratingSystem}
+                      sentiment={game.sentiment}
+                      starRating={game.starRating}
+                      scoreRating={game.scoreRating}
+                      variant="inline-bar"
+                      onToggleSentiment={(val) => onToggleSentiment(game.id, val)}
+                      onSetStarRating={(stars) => onSetStarRating?.(game.id, stars)}
+                      onSetScoreRating={(score) => onSetScoreRating?.(game.id, score)}
+                    />
+                  </div>
+                )}
 
                 <select
                   aria-label={`Change status for ${game.title}`}
