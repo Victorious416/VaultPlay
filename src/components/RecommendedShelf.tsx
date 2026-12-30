@@ -598,13 +598,6 @@ export function RecommendedShelf({
     ? isFutureRelease(activeGame.firstReleaseTimestamp, activeGame.releaseDateHuman)
     : false;
 
-  const reasonBadgeClass =
-    activeEntry?.bucket === 'taste'
-      ? 'border-[#B967FF]/45 bg-[#B967FF]/20 text-purple-100'
-      : activeEntry?.bucket === 'gem'
-        ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-100'
-        : 'border-[#00F0FF]/40 bg-[#00F0FF]/15 text-[#9CF7FF]';
-
   const tagScrollMaskImage =
     tagScrollEdges.left && tagScrollEdges.right
       ? 'linear-gradient(to right, transparent 0px, black 22px, black calc(100% - 22px), transparent 100%)'
@@ -727,24 +720,55 @@ export function RecommendedShelf({
               }}
             />
 
-            {/* Left: Clickable Sharp 3:4 Portrait Cover Art */}
-            <button
-              type="button"
-              onClick={() => onSelectRecommended?.(activeGame)}
-              title="Preview on right panel"
-              aria-label={`Preview ${activeGame.title} in detail panel`}
-              className={`relative z-10 w-[64px] sm:w-[88px] shrink-0 self-center rounded-lg overflow-hidden border transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF] ${
-                selectedRecommendedIgdbId === activeGame.igdbId
-                  ? 'border-[#00F0FF] ring-2 ring-[#00F0FF]/45 shadow-[0_0_20px_rgba(0,240,255,0.3)]'
-                  : 'border-white/20 shadow-[0_10px_24px_rgba(0,0,0,0.65)] hover:border-[#00F0FF]/70 hover:shadow-[0_0_18px_rgba(0,240,255,0.25)]'
-              }`}
-            >
-              <GameCoverArt
-                title={activeGame.title}
-                coverUrl={activeGame.coverUrl}
-                className="w-full"
-              />
-            </button>
+            {/* Left: Clickable Sharp 3:4 Portrait Cover Art + Mobile-Only Controls */}
+            <div className="relative z-10 flex w-[64px] sm:w-[88px] shrink-0 self-center flex-col items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onSelectRecommended?.(activeGame)}
+                title="Preview on right panel"
+                aria-label={`Preview ${activeGame.title} in detail panel`}
+                className={`w-full rounded-lg overflow-hidden border transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00F0FF] ${
+                  selectedRecommendedIgdbId === activeGame.igdbId
+                    ? 'border-[#00F0FF] ring-2 ring-[#00F0FF]/45 shadow-[0_0_20px_rgba(0,240,255,0.3)]'
+                    : 'border-white/20 shadow-[0_10px_24px_rgba(0,0,0,0.65)] hover:border-[#00F0FF]/70 hover:shadow-[0_0_18px_rgba(0,240,255,0.25)]'
+                }`}
+              >
+                <GameCoverArt
+                  title={activeGame.title}
+                  coverUrl={activeGame.coverUrl}
+                  className="w-full"
+                />
+              </button>
+
+              {(deckLength > 1 || dismissedIds.length > 0) && (
+                <div className="flex sm:hidden w-full items-center justify-center gap-1">
+                  {deckLength > 1 && (
+                    <button
+                      type="button"
+                      disabled={!pools || isLoading}
+                      onClick={handleShuffle}
+                      title="Shuffle"
+                      aria-label="Shuffle recommendations"
+                      className="inline-flex h-5 w-6 shrink-0 items-center justify-center rounded-md border border-white/[0.1] bg-[#090612]/75 text-slate-300 hover:border-[#00F0FF]/50 hover:text-[#00F0FF] disabled:opacity-40 transition-colors"
+                    >
+                      <Shuffle className="w-3 h-3" />
+                    </button>
+                  )}
+
+                  {dismissedIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onResetDismissed}
+                      title={`Restore ${dismissedIds.length} hidden recommendations`}
+                      aria-label={`Reset ${dismissedIds.length} hidden recommendations`}
+                      className="inline-flex h-5 w-6 shrink-0 items-center justify-center rounded-md border border-[#FF2E97]/35 bg-[#FF2E97]/15 text-pink-100 hover:bg-[#FF2E97]/25 transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
 
             {/* Right: Game About Information + Actions + Navigation */}
             <div className="relative z-10 flex-1 min-w-0 flex flex-col justify-between gap-1 sm:gap-1.5">
@@ -790,11 +814,12 @@ export function RecommendedShelf({
                 >
                   {activeReason && (
                     <span
+                      role="img"
                       title={activeReason}
-                      className={`inline-flex max-w-[165px] sm:max-w-[240px] shrink-0 whitespace-nowrap items-center gap-1 rounded-md border px-1.5 py-0 sm:py-0.5 text-[10px] sm:text-[10.5px] font-semibold ${reasonBadgeClass}`}
+                      aria-label={activeReason}
+                      className="inline-flex h-[18px] sm:h-5 shrink-0 items-center justify-center rounded-md border border-[#B967FF]/45 bg-[#B967FF]/20 px-1.5 text-purple-200"
                     >
-                      <Sparkles className="w-2.5 h-2.5 shrink-0" />
-                      <span className="truncate">{activeReason}</span>
+                      <Sparkles className="w-2.5 h-2.5 sm:w-3 sm:h-3 shrink-0" />
                     </span>
                   )}
 
@@ -884,7 +909,7 @@ export function RecommendedShelf({
                   </button>
                 </div>
 
-                <div className="ml-auto inline-flex shrink-0 items-center gap-1 sm:gap-1.5">
+                <div className="hidden sm:inline-flex ml-auto shrink-0 items-center gap-1.5">
                   {dismissedIds.length > 0 && (
                     <button
                       type="button"

@@ -57,6 +57,7 @@ export interface VaultPlayDesktopBridge {
   isElectron: boolean;
   setZoomFactor: (factor: number) => void;
   getZoomFactor: () => number;
+  openExternal?: (url: string) => Promise<boolean>;
 }
 
 declare global {

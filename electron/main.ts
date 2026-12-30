@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import dotenv from 'dotenv';
-import { app, BrowserWindow, Menu, nativeTheme, screen, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeTheme, screen, shell } from 'electron';
 import express from 'express';
 import { createApiApp } from '../server/app.js';
 import {
@@ -78,6 +78,15 @@ function isAllowedOAuthPopupUrl(rawUrl: string): boolean {
   }
 }
 
+function isSafeExternalHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function createMainWindow(port: number): void {
   const iconPath = path.join(app.getAppPath(), 'build', 'icon.ico');
   const localOrigin = `http://127.0.0.1:${port}`;
@@ -122,8 +131,20 @@ function createMainWindow(port: number): void {
     if (url.startsWith(localOrigin) || isAllowedOAuthPopupUrl(url)) {
       return { action: 'allow' };
     }
-    void shell.openExternal(url);
+    if (isSafeExternalHttpUrl(url)) {
+      void shell.openExternal(url);
+    }
     return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url.startsWith(localOrigin) || isAllowedOAuthPopupUrl(url)) {
+      return;
+    }
+    event.preventDefault();
+    if (isSafeExternalHttpUrl(url)) {
+      void shell.openExternal(url);
+    }
   });
 
   win.on('closed', () => {
@@ -148,6 +169,14 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     nativeTheme.themeSource = 'dark';
     Menu.setApplicationMenu(null);
+
+    ipcMain.handle('vaultplay:open-external', async (_event, rawUrl: unknown) => {
+      if (typeof rawUrl !== 'string' || !isSafeExternalHttpUrl(rawUrl)) {
+        return false;
+      }
+      await shell.openExternal(rawUrl);
+      return true;
+    });
 
     const baseDir = resolveRuntimeBaseDir({
       isPackaged: app.isPackaged,

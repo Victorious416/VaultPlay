@@ -19,6 +19,7 @@ import {
   type Sentiment,
 } from '../../shared/types';
 import type { NumericRatingFilter } from '../utils/preferences';
+import { openExternalReleaseUrl, useReleaseUpdateCheck } from '../utils/updateChecker';
 import { PlatformIcon } from './PlatformIcon';
 
 interface HeaderBarProps {
@@ -145,6 +146,8 @@ export function HeaderBar({
   onOpenSettingsModal,
   onResetFilters,
 }: HeaderBarProps) {
+  const updateInfo = useReleaseUpdateCheck();
+
   const statusDot = (() => {
     if (!igdbStatus || igdbStatus.activeProvider === 'cheapshark') {
       return {
@@ -366,6 +369,35 @@ export function HeaderBar({
                 <Sparkles className="w-3 h-3 text-[#FF9F43]" />
                 <span className="hidden sm:inline">Clear sample</span>
               </button>
+            )}
+
+            {/* Subtle GitHub Release Update Indicator (only when a newer release exists) */}
+            {updateInfo?.updateAvailable && updateInfo.latestVersion && (
+              <>
+                <a
+                  href={updateInfo.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => openExternalReleaseUrl(updateInfo.releaseUrl, e)}
+                  title={`VaultPlay v${updateInfo.latestVersion} available — tap to download`}
+                  aria-label={`VaultPlay v${updateInfo.latestVersion} available — tap to download`}
+                  className="inline-flex sm:hidden h-7 w-6 items-center justify-center rounded-lg border border-[#FF9F43]/35 bg-[#130D22] hover:border-[#FF9F43]/60 transition-colors"
+                >
+                  <span className="h-2 w-2 rounded-full bg-[#FF9F43] shadow-[0_0_8px_rgba(255,159,67,0.85)] animate-pulse" />
+                </a>
+                <a
+                  href={updateInfo.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => openExternalReleaseUrl(updateInfo.releaseUrl, e)}
+                  title={`VaultPlay v${updateInfo.latestVersion} available — click to download`}
+                  aria-label={`VaultPlay v${updateInfo.latestVersion} available — click to download`}
+                  className="hidden sm:inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#FF9F43]/35 bg-[#FF9F43]/10 px-2.5 text-[11px] font-medium text-[#FFD8A8] hover:border-[#FF9F43]/60 hover:bg-[#FF9F43]/20 transition-colors"
+                >
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-[#FF9F43] shadow-[0_0_8px_rgba(255,159,67,0.85)] animate-pulse" />
+                  <span>Update available</span>
+                </a>
+              </>
             )}
 
             {/* IGDB Connection Status Dot */}

@@ -125,6 +125,17 @@ import {
   resolveSpotlightSwipeAction,
 } from '../src/utils/recommendations.js';
 import { formatReleaseDatePill, isFutureRelease } from '../src/utils/releaseDate.js';
+import {
+  GITHUB_LATEST_RELEASE_FALLBACK_URL,
+  UPDATE_CHECK_STORAGE_KEY,
+  UPDATE_CHECK_TTL_MS,
+  checkForAppUpdate,
+  compareSemver,
+  getCurrentAppVersion,
+  isNewerSemver,
+  parseSemver,
+  sanitizeGitHubReleaseUrl,
+} from '../src/utils/updateChecker.js';
 import { parseVideoSource } from '../src/utils/video.js';
 
 const tempDirs: string[] = [];
@@ -3253,5 +3264,226 @@ describe('23. "For You" Taste Profile, Freshness Decay, Smart Mix & 7-Day Simila
       rng: () => 0.3,
     });
     expect(new Set(smartDeck.map((e) => e.igdbId))).toEqual(new Set([601, 602, 604, 606, 609]));
+  });
+});
+
+describe('24. GitHub Release Update Checker (Semver, 6h Cache & Silent Errors)', () => {
+  function createMemoryStorage() {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+    };
+  }
+
+  it('exposes package.json version via __APP_VERSION__ and compares semantic versions properly', () => {
+    expect(getCurrentAppVersion()).toBe('1.0.3');
+
+    expect(parseSemver('v1.0.4')).toEqual({
+      major: 1,
+      minor: 0,
+      patch: 4,
+      normalized: '1.0.4',
+    });
+    expect(parseSemver('V2.3.10+build.5')).toEqual({
+      major: 2,
+      minor: 3,
+      patch: 10,
+      normalized: '2.3.10',
+    });
+
+    // Reject malformed and prerelease tags
+    for (const bad of ['', 'latest', '1.0', 'vv1.0.4', '1.0.x', 'v1.0.4-beta.1']) {
+      expect(parseSemver(bad)).toBeNull();
+      expect(isNewerSemver(bad, '1.0.3')).toBe(false);
+    }
+
+    // Newer patch, double-digit patch, minor, major
+    expect(compareSemver('v1.0.4', '1.0.3')).toBe(1);
+    expect(compareSemver('1.0.10', '1.0.3')).toBe(1);
+    expect(compareSemver('v1.1.0', '1.0.9')).toBe(1);
+    expect(compareSemver('V2.0.0', '1.9.9')).toBe(1);
+
+    // Equal and older
+    expect(compareSemver('v1.0.3', '1.0.3')).toBe(0);
+    expect(compareSemver('1.0.2', '1.0.3')).toBe(-1);
+    expect(compareSemver('0.9.99', '1.0.3')).toBe(-1);
+    expect(isNewerSemver('1.0.10', '1.0.3')).toBe(true);
+    expect(isNewerSemver('v1.0.3', '1.0.3')).toBe(false);
+    expect(isNewerSemver('1.0.2', '1.0.3')).toBe(false);
+
+    // URL sanitization allows only https://github.com URLs
+    expect(sanitizeGitHubReleaseUrl('https://github.com/Victorious416/VaultPlay/releases/tag/v1.0.4')).toBe(
+      'https://github.com/Victorious416/VaultPlay/releases/tag/v1.0.4'
+    );
+    expect(sanitizeGitHubReleaseUrl('https://evil.example.com/release')).toBe(
+      GITHUB_LATEST_RELEASE_FALLBACK_URL
+    );
+    expect(sanitizeGitHubReleaseUrl('javascript:alert(1)')).toBe(
+      GITHUB_LATEST_RELEASE_FALLBACK_URL
+    );
+  });
+
+  it('caches GitHub release checks for 6 hours, clears indicator on upgrade, and ignores drafts/prereleases', async () => {
+    const storage = createMemoryStorage();
+    const baseMs = Date.UTC(2026, 11, 30, 1, 0, 0);
+
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v1.0.10',
+          html_url: 'https://github.com/Victorious416/VaultPlay/releases/tag/v1.0.10',
+          draft: false,
+          prerelease: false,
+        }),
+        { status: 200 }
+      )
+    );
+
+    const first = await checkForAppUpdate({
+      currentVersion: '1.0.3',
+      fetchFn: fetchMock,
+      storage,
+      nowMs: baseMs,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(first).toEqual({
+      updateAvailable: true,
+      latestVersion: '1.0.10',
+      currentVersion: '1.0.3',
+      releaseUrl: 'https://github.com/Victorious416/VaultPlay/releases/tag/v1.0.10',
+      cached: false,
+    });
+    expect(storage.map.has(UPDATE_CHECK_STORAGE_KEY)).toBe(true);
+
+    // Within 6h window, uses cache with 0 extra fetch calls
+    const cachedHit = await checkForAppUpdate({
+      currentVersion: '1.0.3',
+      fetchFn: fetchMock,
+      storage,
+      nowMs: baseMs + UPDATE_CHECK_TTL_MS - 1000,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cachedHit?.cached).toBe(true);
+    expect(cachedHit?.updateAvailable).toBe(true);
+
+    // Upgrading app immediately clears updateAvailable even before cache expires
+    const afterUpgrade = await checkForAppUpdate({
+      currentVersion: '1.0.10',
+      fetchFn: fetchMock,
+      storage,
+      nowMs: baseMs + 10_000,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(afterUpgrade?.updateAvailable).toBe(false);
+
+    // After 6h TTL expires, re-fetches and ignores prerelease/draft payloads
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          tag_name: 'v1.1.0',
+          html_url: 'https://github.com/Victorious416/VaultPlay/releases/tag/v1.1.0',
+          draft: false,
+          prerelease: true,
+        }),
+        { status: 200 }
+      )
+    );
+    const afterTtl = await checkForAppUpdate({
+      currentVersion: '1.0.3',
+      fetchFn: fetchMock,
+      storage,
+      nowMs: baseMs + UPDATE_CHECK_TTL_MS + 1000,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(afterTtl?.updateAvailable).toBe(false);
+    expect(afterTtl?.latestVersion).toBeNull();
+
+    // Draft release ignored as well
+    const draftStorage = createMemoryStorage();
+    const draftFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v2.0.0',
+          html_url: 'https://github.com/Victorious416/VaultPlay/releases/tag/v2.0.0',
+          draft: true,
+          prerelease: false,
+        }),
+        { status: 200 }
+      )
+    );
+    const draftResult = await checkForAppUpdate({
+      currentVersion: '1.0.3',
+      fetchFn: draftFetch,
+      storage: draftStorage,
+      nowMs: baseMs,
+    });
+    expect(draftResult?.updateAvailable).toBe(false);
+    expect(draftResult?.latestVersion).toBeNull();
+  });
+
+  it('fails silently on offline errors, rate limits (403/429), and 404 without throwing', async () => {
+    const baseMs = Date.UTC(2026, 11, 30, 2, 0, 0);
+
+    // Offline / network error
+    const offlineStorage = createMemoryStorage();
+    const offlineRes = await checkForAppUpdate({
+      currentVersion: '1.0.3',
+      fetchFn: vi.fn(async () => {
+        throw new Error('Network offline');
+      }),
+      storage: offlineStorage,
+      nowMs: baseMs,
+    });
+    expect(offlineRes).toBeNull();
+    expect(offlineStorage.map.size).toBe(0);
+
+    // Rate limit (403) backs off for 6h and returns null
+    const rateLimitStorage = createMemoryStorage();
+    const rateLimitFetch = vi.fn(async () => new Response('Forbidden', { status: 403 }));
+    expect(
+      await checkForAppUpdate({
+        currentVersion: '1.0.3',
+        fetchFn: rateLimitFetch,
+        storage: rateLimitStorage,
+        nowMs: baseMs,
+      })
+    ).toBeNull();
+    expect(rateLimitFetch).toHaveBeenCalledTimes(1);
+    expect(
+      await checkForAppUpdate({
+        currentVersion: '1.0.3',
+        fetchFn: rateLimitFetch,
+        storage: rateLimitStorage,
+        nowMs: baseMs + 60_000,
+      })
+    ).toMatchObject({ updateAvailable: false, cached: true });
+    expect(rateLimitFetch).toHaveBeenCalledTimes(1);
+
+    // 429 rate limit also returns null and backs off
+    const rl429Storage = createMemoryStorage();
+    expect(
+      await checkForAppUpdate({
+        currentVersion: '1.0.3',
+        fetchFn: vi.fn(async () => new Response('Too Many Requests', { status: 429 })),
+        storage: rl429Storage,
+        nowMs: baseMs,
+      })
+    ).toBeNull();
+    expect(rl429Storage.map.has(UPDATE_CHECK_STORAGE_KEY)).toBe(true);
+
+    // 404 caches empty result silently
+    const notFoundStorage = createMemoryStorage();
+    expect(
+      await checkForAppUpdate({
+        currentVersion: '1.0.3',
+        fetchFn: vi.fn(async () => new Response('Not Found', { status: 404 })),
+        storage: notFoundStorage,
+        nowMs: baseMs,
+      })
+    ).toMatchObject({ updateAvailable: false, latestVersion: null, cached: false });
   });
 });

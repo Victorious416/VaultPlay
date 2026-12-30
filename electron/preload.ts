@@ -1,4 +1,4 @@
-import { contextBridge, webFrame } from 'electron';
+import { contextBridge, ipcRenderer, webFrame } from 'electron';
 
 function clampZoomFactor(factor: number): number {
   if (!Number.isFinite(factor)) return 1;
@@ -12,5 +12,8 @@ contextBridge.exposeInMainWorld('vaultplayDesktop', {
   },
   getZoomFactor(): number {
     return webFrame.getZoomFactor();
+  },
+  openExternal(url: string): Promise<boolean> {
+    return ipcRenderer.invoke('vaultplay:open-external', url);
   },
 });
